@@ -6,10 +6,10 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from gate import Gate, HOP_HEADERS, SIGNALS, Stop, detect, origin
+from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, origin)
 
 
-OUTER_HTML = 'document.documentElement.outerHTML'
+OUTER_HTML = 'document.documentElement ? document.documentElement.outerHTML : ""'
 COOKIE_FIELDS = ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite')
 
 
@@ -68,7 +68,7 @@ OBSERVER = '''(() => {
       else check(m.target);
     }
   }).observe(document, {childList: true, subtree: true, attributes: true, characterData: true});
-})();''' % json.dumps(SIGNALS)
+})();''' % json.dumps(INTERACTIVE_CHALLENGE_SIGNALS)
 
 
 class RequestPairing:
@@ -107,7 +107,7 @@ class RequestPairing:
 
 
 class WebView:
-    def __init__(self, cdp, req, response, headers):
+    def __init__(self, cdp, req, response, headers, deadline=None):
         self.cdp = cdp
         self.result = response
         self.stats = response['diagnostics']
@@ -124,6 +124,11 @@ class WebView:
         if self.js is None and delay == 0:
             delay = 900
         self.delay = (100 + delay) / 1000
+        self.timeout_s = max(0.5, int(req.get('timeoutMs', 20000)) / 1000)
+        self.deadline = deadline if deadline is not None else (time.monotonic() + self.timeout_s)
+        self.passive_window = min(self.timeout_s, max(delay / 1000, 10.0))
+        self.passive_deadline = None
+        self.passive_signals = []
         self.due = self.evaluation = self.loader = None
         self.retry = 0
         self.first = True
@@ -169,7 +174,7 @@ class WebView:
         if main:
             self.first = False
         if first and self.html:
-            detect(self.html)
+            detect(self.html, allow_passive=True)
             data = self.html.encode(self.gate.encoding)
             reply = dict(responseCode=200, responseHeaders=[dict(name='Content-Type',
                          value='text/html; charset=' + self.gate.encoding)], body=base64.b64encode(data).decode())
@@ -192,15 +197,28 @@ class WebView:
         self.cdp.call('Fetch.fulfillRequest', requestId=rid, **reply)
         return False
 
-    def document(self):
-        value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result']['value']
-        detect(value)
+    def document(self, allow_passive=False):
+        value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result'].get('value') or ''
+        detect(value, allow_passive=allow_passive)
         return value
 
     def evaluate(self):
         self.due = None
-        body = self.document()
-        if not self.js or self.js == OUTER_HTML:
+        body = self.document(allow_passive=True)
+        passive = detect_passive(body)
+        if passive:
+            self.passive_signals = passive
+            now = time.monotonic()
+            hard = self.deadline - 0.35
+            if self.passive_deadline is None:
+                self.passive_deadline = min(now + self.passive_window, hard)
+            if now < self.passive_deadline:
+                self.due = min(now + 0.2, self.passive_deadline)
+                return False
+            raise Stop('CHALLENGE_REQUIRED', *passive)
+        self.passive_deadline = None
+        self.passive_signals = []
+        if not self.js or self.js == 'document.documentElement.outerHTML':
             self.result.update(body=body, jsResult=body if self.js else None)
             return not self.sniff
         # Do not block the event pump: an awaited fetch or a sniffer-triggered
@@ -250,9 +268,22 @@ class WebView:
         elif method == 'Page.frameStartedLoading' and p['frameId'] == self.frame:
             self.due = self.evaluation = None
         elif method == 'Page.lifecycleEvent' and p['name'] == 'load' and p['loaderId'] == self.loader:
-            if not self.sniff or self.js:
+            body = self.document(allow_passive=True)
+            passive = detect_passive(body)
+            if passive:
+                self.passive_signals = passive
+                now = time.monotonic()
+                hard = self.deadline - 0.35
+                if self.passive_deadline is None:
+                    self.passive_deadline = min(now + self.passive_window, hard)
+                if now >= self.passive_deadline:
+                    raise Stop('CHALLENGE_REQUIRED', *passive)
+                self.due = min(now + 0.2, self.passive_deadline)
+            else:
+                self.passive_deadline = None
+                self.passive_signals = []
                 self.due = time.monotonic() + self.delay
-        elif method == 'Runtime.bindingCalled' and p['name'] == 'reportChallenge' and p['payload'] in SIGNALS:
+        elif method == 'Runtime.bindingCalled' and p['name'] == 'reportChallenge' and p['payload'] in INTERACTIVE_CHALLENGE_SIGNALS:
             raise Stop('CHALLENGE_REQUIRED', p['payload'])
         elif method == 'Page.javascriptDialogOpening':
             detect(p['message'])

@@ -92,11 +92,71 @@ class Bridge(Local):
 
     def test_challenge_stops_javascript(self):
         self.source['searchUrl'] = '/start,{"webView":true,"webJs":"fetch(\'/must-not-run\')"}'
-        self.server.pages['/start'] = (200, '<script>window._cf_chl_opt={}</script><img src="/later">', {})
+        self.server.pages['/start'] = (200, '<div class="cf-turnstile">Verify you are human</div><img src="/later">', {})
         doc = self.search(code=4)
         self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
         self.assertEqual(self.paths(), ['/start'])
 
+    def test_passive_wait_passes_and_syncs_cookies_offline_and_live(self):
+        self.server.pages = {
+            '/start': (200, '<a href="/book">Seed</a>', {}),
+            '/cf': (200, '<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
+                         '<script src="/cdn-cgi/challenge-platform/pass.js"></script>'
+                         '<button onclick="fetch(\'/clicked\')">click</button>', {}),
+            '/cdn-cgi/challenge-platform/pass.js': (200, 'setTimeout(()=>{document.cookie="cf_ok=PRIVATE123;path=/";'
+                                                         'location.replace("/real");},60);', {}),
+            '/nojs': (200, '<html class="no-js"><script src="/somework.js"></script>'
+                           '<button onclick="fetch(\'/clicked\')">click</button></html>', {}),
+            '/somework.js': (200, 'setTimeout(()=>{document.cookie="nojs_ok=PRIVATE123;path=/";'
+                                  'location.replace("/real");},60);', {}),
+            '/real': (200, '<div id="done">PASS_OK</div>', {}),
+            '/after': (200, 'COOKIE_SYNCED', {}),
+        }
+        for entry, cookie_key in [('/cf', 'cf_ok'), ('/nojs', 'nojs_ok')]:
+            for offline in (False, True):
+                with self.subTest(entry=entry, offline=offline):
+                    self.server.seen.clear()
+                    self.source['searchUrl'] = '/start'
+                    self.source['ruleSearch']['name'] = (
+                        "@js:var w=java.webView(null,'" + self.url + entry +
+                        "','document.getElementById(\"done\").textContent');"
+                        "var a=java.ajax('" + self.url + "/after');w+':'+a")
+                    fixture = None
+                    if offline:
+                        fixture = {
+                            'allowedOrigins': [self.url],
+                            'responses': {
+                                self.url + '/start': '<a href="/book">Seed</a>',
+                                self.url + '/after': 'COOKIE_SYNCED',
+                            }
+                        }
+                    doc = self.search('--timeout-ms', '8000', fixture=fixture)
+                    self.assertEqual(doc['data']['search'][0]['name'], 'PASS_OK:COOKIE_SYNCED')
+                    self.assertNotIn('/clicked', self.paths())
+                    if not offline:
+                        self.assertIn(cookie_key + '=PRIVATE123', self.server.seen[-1][1].get('Cookie', ''))
+                    self.assertEqual(doc['stages'][0]['webView'][0]['admittedRequests'], 3)
+
+    def test_passive_wait_stuck_stops_without_webjs(self):
+        self.source['searchUrl'] = '/start,{"webView":true,"webJs":"fetch(\'/must-not-run\')"}'
+        self.server.pages['/start'] = (200, '<title>Just a moment...</title><script>window._cf_chl_opt={}</script>', {})
+        doc = self.search('--timeout-ms', '2200', code=4)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
+        self.assertEqual(self.paths(), ['/start'])
+
+    def test_http_passive_wait_handoff_to_webview(self):
+        self.server.pages = {
+            '/start': (200, '<html class="no-js"><script src="/somework.js"></script></html>', {}),
+            '/somework.js': (200, 'setTimeout(()=>{document.cookie="pass=PRIVATE123;path=/";'
+                                  'location.replace("/books");},60);', {}),
+            '/books': (200, '<a href="/b1">Unblocked</a>', {}),
+        }
+        self.source['ruleSearch']['bookList'] = (
+            "@js:var h=String(result);if(h.indexOf('no-js')>=0){h=java.webView(null,baseUrl,null);}"
+            "org.jsoup.Jsoup.parse(h).select('a')")
+        doc = self.search('--timeout-ms', '8000')
+        self.assertEqual(doc['data']['search'][0]['name'], 'Unblocked')
+        self.assertEqual(self.paths(), ['/start', '/start', '/somework.js', '/books'])
     def test_offline_origin_and_budget(self):
         self.source['searchUrl'] = '/start,{"webView":true}'
         self.server.pages['/start'] = (200, '<script src="/asset"></script>', {})

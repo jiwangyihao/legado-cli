@@ -17,15 +17,21 @@ class Stop(Exception):
         self.http_status = http_status
 
 
-SIGNALS = {
+PASSIVE_WAIT_SIGNALS = {
     '_cf_chl_opt': r'_cf_chl_opt|/cdn-cgi/challenge-platform/',
     'challenges.css': r'challenges\.css',
-    'turnstile': r'turnstile|challenges\.cloudflare\.com',
     'just_a_moment': r'just a moment\s*(?:\.{3}|…)',
-    'captcha': r'captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|请完成安全验证|verify (?:that )?you are human',
-    'verification': r'\bno-js\b|somework|搜[索尋][验驗][证證]|search_challenge',
+    'no_js': r'\bno-js\b',
+    'somework': r'somework',
 }
-PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in SIGNALS.items()]
+INTERACTIVE_CHALLENGE_SIGNALS = {
+    'turnstile': r'turnstile|challenges\.cloudflare\.com',
+    'captcha': r'captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge',
+}
+SIGNALS = {**PASSIVE_WAIT_SIGNALS, **INTERACTIVE_CHALLENGE_SIGNALS}
+PASSIVE_PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in PASSIVE_WAIT_SIGNALS.items()]
+INTERACTIVE_PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in INTERACTIVE_CHALLENGE_SIGNALS.items()]
+PATTERNS = PASSIVE_PATTERNS + INTERACTIVE_PATTERNS
 LOGIN_LOCATION = re.compile(r'(?:^|/)(?:login|signin|sign-in|log-in)(?:[./?#;]|$)', re.I)
 LOGIN_WALL = re.compile(
     r'<title[^>]*>\s*(?:(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|'
@@ -38,12 +44,21 @@ HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authorization', 'proxy-authent
                'transfer-encoding', 'upgrade', 'trailer', 'te', 'content-length'}
 
 
-def detect(text, status=None):
-    signals = [key for key, pattern in PATTERNS if pattern.search(text)]
-    if signals:
+def detect_passive(text):
+    return [key for key, pattern in PASSIVE_PATTERNS if pattern.search(text)]
+
+
+def detect(text, status=None, allow_passive=False):
+    interactive = [key for key, pattern in INTERACTIVE_PATTERNS if pattern.search(text)]
+    if interactive:
+        signals = interactive + [key for key in detect_passive(text) if key not in interactive]
         raise Stop('CHALLENGE_REQUIRED', *signals, http_status=status)
     if LOGIN_WALL.search(text):
         raise Stop('RESTRICTED_RESPONSE', 'login_wall', http_status=status)
+    if not allow_passive:
+        passive = detect_passive(text)
+        if passive:
+            raise Stop('CHALLENGE_REQUIRED', *passive, http_status=status)
 
 
 def origin(url):
@@ -66,7 +81,7 @@ def _response(response, encoding):
         raise Stop('RESTRICTED_RESPONSE', f'HTTP_{code}', http_status=code)
     if response.getheader('cf-mitigated', '').lower() == 'challenge':
         raise Stop('CHALLENGE_REQUIRED', 'cf-mitigated', http_status=code)
-    detect(response.getheader('Location', ''), code)
+    detect(response.getheader('Location', ''), code, allow_passive=True)
     if 300 <= code < 400 and LOGIN_LOCATION.search(response.getheader('Location', '')):
         raise Stop('RESTRICTED_RESPONSE', 'login_redirect', http_status=code)
     content_type = response.headers.get_content_type()
@@ -86,7 +101,7 @@ def _response(response, encoding):
             raise Stop('ERROR')
         if textual:
             text = tail + decode.decode(chunk)
-            detect(text, code)
+            detect(text, code, allow_passive=True)
             tail = text[-128:]
         data.extend(chunk)
     if (inflate and not inflate.eof) or response.length:
@@ -120,7 +135,7 @@ class Gate:
             raise Stop('OFFLINE_BLOCKED')
         if self.callback and endpoint == origin(self.callback):
             raise Stop('OFFLINE_BLOCKED')
-        detect(url)
+        detect(url, allow_passive=True)
 
     def _post(self, payload, timeout):
         conn, path = _connection(self.callback, timeout)

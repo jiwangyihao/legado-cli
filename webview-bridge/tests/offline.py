@@ -145,18 +145,40 @@ class Local(BaseHTTPRequestHandler):
         if path == '/redir':
             return self.send('', 302, Location='/captured')
         if path == '/dynamic':
-            return self.send('''<script>setTimeout(()=>{document.title=['Just a','moment...'].join(' ')},15)</script>''')
+            return self.send('''<script>setTimeout(()=>{document.body.innerHTML='<p>请输入图片中的验证码</p>'},15)</script>''')
         if path == '/stream':
             self.send_response(200)
-            self.send_header('Content-Type', 'text/html')
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Transfer-Encoding', 'chunked')
             self.end_headers()
-            for chunk in (b'<title>Just a ', b'moment...</title>'):
+            for chunk in ('<div class="cf-'.encode(), 'turnstile">Verify you are human</div>'.encode()):
                 self.wfile.write(b'%x\r\n%s\r\n' % (len(chunk), chunk))
             # Never send the terminal chunk: a buffering bridge will time out.
             self.connection.settimeout(5)
             self.connection.recv(1)
             return
+        if path == '/passive-cf':
+            return self.send('<title>Just a moment...</title><link href="challenges.css">'
+                             '<script>window._cf_chl_opt={};</script>'
+                             '<script src="/cdn-cgi/challenge-platform/ch.js"></script>'
+                             '<button onclick="fetch(\'/clicked\')">click</button>')
+        if path == '/cdn-cgi/challenge-platform/ch.js':
+            return self.send('setTimeout(()=>{document.cookie="cf_pass=' + case.secret + '; path=/";'
+                             'location.replace("/passive-real");},80);', content='text/javascript')
+        if path == '/passive-nojs':
+            return self.send('<html class="no-js"><head><title>checking</title></head><body>'
+                             '<script src="/somework.js"></script>'
+                             '<button onclick="fetch(\'/clicked\')">click</button></body></html>')
+        if path == '/somework.js':
+            return self.send('setTimeout(()=>{document.cookie="js_pass=' + case.secret + '; path=/";'
+                             'location.replace("/passive-real");},80);', content='text/javascript')
+        if path == '/passive-real':
+            if case.secret in (self.headers.get('Cookie') or ''):
+                return self.send('<title>real page</title><div id="ok">passed</div>')
+            return self.send('<title>missing cookie</title>', 403)
+        if path == '/passive-stuck':
+            return self.send('<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
+                             '<button onclick="fetch(\'/clicked\')">click</button>')
         if path == '/human':
             return self.send('<title>Just a moment...</title><div class="cf-turnstile"></div>'
                              '<link href="challenges.css"><script>window._cf_chl_opt={}</script>' + TRIPWIRE)
@@ -370,11 +392,45 @@ class Offline(unittest.TestCase):
     def test_streaming_challenge_without_eof(self):
         reply = self.call('/stream', status='CHALLENGE_REQUIRED', javaScript=WEB_JS,
                           timeoutMs=3500, budget=self.callback)
-        self.assertEqual(reply['challenge']['signals'], ['just_a_moment'])
+        self.assertEqual(set(reply['challenge']['signals']), {'turnstile', 'captcha'})
         self.assertEqual(self.wire(), ['/stream'])
         self.assertEqual(self.events[-1], ('release', 5, 200, True))
         print('stream interrupted before EOF', reply['diagnostics']['durationMs'], 'ms', flush=True)
 
+    def test_passive_wait_passes_offline_and_live(self):
+        for mode in ('offline', 'live'):
+            for start_path, script_path, cookie_name in [
+                ('/passive-cf', '/cdn-cgi/challenge-platform/ch.js', 'cf_pass'),
+                ('/passive-nojs', '/somework.js', 'js_pass'),
+            ]:
+                with self.subTest(mode=mode, path=start_path):
+                    self.requests.clear()
+                    self.events.clear()
+                    self.quota = 6
+                    reply = self.call(start_path, mode=mode, budget=self.callback,
+                                      javaScript='document.getElementById("ok").textContent',
+                                      timeoutMs=6000)
+                    self.assertEqual(reply['jsResult'], 'passed')
+                    self.assertEqual(reply['finalUrl'], self.url + '/passive-real')
+                    self.assertEqual(self.wire(), [start_path, script_path, '/passive-real'])
+                    self.assertNotIn('/clicked', self.wire())
+                    self.assertEqual(reply['diagnostics']['admittedRequests'], 3)
+                    cookies = {c['name']: c['value'] for c in reply['cookies']}
+                    self.assertEqual(cookies.get(cookie_name), self.secret)
+                    admitted = [e[1] for e in self.events if e[0] == 'admit']
+                    released = [e[3] for e in self.events if e[0] == 'release']
+                    self.assertEqual(admitted, [start_path, script_path, '/passive-real'])
+                    self.assertEqual(released, [False, False, False])
+
+    def test_passive_wait_stuck_stops_without_webjs(self):
+        reply = self.call('/passive-stuck', status='CHALLENGE_REQUIRED', javaScript=WEB_JS,
+                          delayTimeMs=100, timeoutMs=1800, budget=self.callback)
+        self.assertIsNone(reply['jsResult'])
+        self.assertTrue(reply['challenge']['detected'])
+        self.assertIn('_cf_chl_opt', reply['challenge']['signals'])
+        self.assertEqual(self.wire(), ['/passive-stuck'])
+        self.assertNotIn('/webjs', self.wire())
+        self.assertNotIn('/clicked', self.wire())
     def test_timeout_and_empty_eof(self):
         self.call('/wait', status='TIMEOUT', timeoutMs=1500, javaScript='new Promise(()=>{})')
         self.assertTrue(self.arrived.is_set() and self.owned)

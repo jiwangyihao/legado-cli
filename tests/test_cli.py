@@ -92,7 +92,7 @@ class Cli(Local):
         self.assertEqual(doc['data']['search'][0]['name'],'FromJsoup')
         self.assertEqual(doc['budget']['jsNetworkCalls'],1)
         self.source['ruleSearch']['name'] = "@js:try{java.get('"+self.url+"/api',{})}catch(e){};java.ajax('"+self.url+"/blocked')"
-        for status,body in [(429,'slow down'),(403,''),(200,'<title>Just a moment...</title>')]:
+        for status,body in [(429,'slow down'),(403,''),(200,'<div>请输入图片中的验证码</div>')]:
             self.snap['responses'][self.url+'/api'] = dict(status=status,body=body)
             doc = self.search(fixture=self.snap,code=4)
             self.assertEqual(doc['budget']['usedRequests'],2)
@@ -180,15 +180,22 @@ class Cli(Local):
 
     def test_verification_and_login_before_source_scripts(self):
         self.source['ruleSearch']['bookList'] = "@js:java.ajax('"+self.url+"/forbidden');[]"
-        challenge = ['<html class="no-js">','<script src="/somework.js"></script>',
-                     '搜索验证','<form id="search_challenge">','<title>Just a moment...</title>']
+        interactive = ['搜索验证','<form id="search_challenge">','<div class="cf-turnstile"></div>','请输入图片中的验证码']
+        passive = ['<html class="no-js">','<script src="/somework.js"></script>','<title>Just a moment...</title>']
         restricted = ['请先登录', '<input type="password">', '<title>Sign in</title>']
-        for body in challenge + restricted:
-            with self.subTest(body=body):
+        for body in interactive + restricted:
+            with self.subTest(mode='normal', body=body):
                 self.snap['responses'][self.url+'/start'] = body
                 result = self.search(fixture=self.snap,code=4)
-                expected = 'CHALLENGE_REQUIRED' if body in challenge else 'RESTRICTED_RESPONSE'
+                expected = 'CHALLENGE_REQUIRED' if body in interactive else 'RESTRICTED_RESPONSE'
                 self.assertEqual(result['diagnostics'][0]['code'],expected)
+                self.assertEqual(result['budget']['jsNetworkCalls'],0)
+                self.assertEqual(result['budget']['usedRequests'],1)
+        for body in passive:
+            with self.subTest(mode='anonymous', body=body):
+                self.snap['responses'][self.url+'/start'] = body
+                result = self.search('--no-cookies',fixture=self.snap,code=4)
+                self.assertEqual(result['diagnostics'][0]['code'],'CHALLENGE_REQUIRED')
                 self.assertEqual(result['budget']['jsNetworkCalls'],0)
                 self.assertEqual(result['budget']['usedRequests'],1)
         for status in (302,401):

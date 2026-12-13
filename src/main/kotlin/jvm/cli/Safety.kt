@@ -105,7 +105,8 @@ class SiteLocks(private val interval: Int, private val timeout: Int) {
 }
 val restrictedStatuses = setOf(401,403,407,429)
 val loginLocation = Regex("""(?i)(?:^|/)(?:login|signin|sign-in|log-in|passport/login)(?:[./?#;]|$)""")
-val challengePattern = Regex("""(?i)_cf_chl_opt|challenges\.css|cdn-cgi/challenge-platform|turnstile|challenges\.cloudflare\.com|just a moment\s*(?:\.{3}|…)|captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜索[验驗][证證]|搜[尋索]驗證|请完成安全验证|verify (?:that )?you are human|\bno-js\b|somework(?:[.\w-]*\.js)?|search_challenge""")
+val passiveWaitPattern = Regex("""(?i)_cf_chl_opt|challenges\.css|cdn-cgi/challenge-platform|just a moment\s*(?:\.{3}|…)|\bno-js\b|somework(?:[.\w-]*\.js)?""")
+val interactiveChallengePattern = Regex("""(?i)turnstile|challenges\.cloudflare\.com|captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge""")
 val restrictedPattern = Regex("""(?is)<title[^>]*>\s*(?:403|429|access denied|forbidden|too many requests|(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|<input\b[^>]{0,512}\btype\s*=\s*["']?password\b|(?:请|請|必须|必須|需要|需)(?:先)?(?:登录|登入|登錄)|login required|(?:log in|sign in) to (?:continue|read|view)|error\s*(?:code)?\s*[:：]?\s*1015|^\s*(?:403 forbidden|429 too many requests|too many requests|访问过于频繁|请求过于频繁)\s*$""")
 class Budget(val args: Options) {
     val max = args.number("max-requests",10,1)
@@ -118,9 +119,10 @@ class Budget(val args: Options) {
     private val locks = SiteLocks(interval,timeout)
     private fun inc(key: String) { counts[key] = (counts[key] as Int) + 1 }
     private fun reject(code: String): Nothing = Guard.abort(Stop(code,4))
-    fun screen(status: Int, text: String = "", challenge: Boolean = false) {
-        if (challenge || challengePattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
+    fun screen(status: Int, text: String = "", challenge: Boolean = false, allowPassive: Boolean = !args.anonymous) {
+        if (challenge || interactiveChallengePattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
         if (status in restrictedStatuses || restrictedPattern.containsMatchIn(text)) reject("RESTRICTED_RESPONSE")
+        if (!allowPassive && passiveWaitPattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
     }
     fun admit(raw: String, method: String, js: Boolean, redirect: Boolean, browser: Boolean = false): Lease {
         Guard.check()
@@ -128,7 +130,7 @@ class Budget(val args: Options) {
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) reject("CREDENTIAL_IN_URL")
         if (browser && !args.live && url.origin() !in allowed) reject("OFFLINE_BLOCKED")
         if (args.live && !args.has("allow-high-risk") && highRisk(url.host)) reject("HIGH_RISK")
-        if (challengePattern.containsMatchIn(raw)) reject("CHALLENGE_REQUIRED")
+        if (interactiveChallengePattern.containsMatchIn(raw) || (args.anonymous && passiveWaitPattern.containsMatchIn(raw))) reject("CHALLENGE_REQUIRED")
         synchronized(this) {
             if (remaining <= 0) reject("BUDGET_EXCEEDED")
             if (redirect && counts["redirectHops"] as Int >= redirects) reject("REDIRECT_LIMIT")

@@ -39,13 +39,14 @@ def main():
             raise Stop('TIMEOUT')
         phase = 'launch'
         browser = Browser(distribution)
+        deadline = time.monotonic() + timeout
         signal.setitimer(signal.ITIMER_REAL, timeout)
         version = browser.start(diagnostics)
         phase = 'profile'
         headers = configure(browser, req, result, version)
         if req['op'] == 'load':
             phase = 'load'
-            WebView(browser, req, result, headers).load()
+            WebView(browser, req, result, headers, deadline=deadline).load()
         result.update(ok=True, status='OK')
     except ParentGone:
         return
