@@ -1,0 +1,161 @@
+package legado
+
+import com.google.gson.*
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.*
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+fun elapsed(start: Long) = (System.nanoTime() - start) / 1_000_000
+fun HttpUrl.origin() = "$scheme://$host:$port"
+fun String.sha256() = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(toByteArray()))
+val privateMode = PosixFilePermissions.fromString("rw-------")
+fun privateFile(path: Path) {
+    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.getPosixFilePermissions(path) != privateMode ||
+        Files.getOwner(path).name != System.getProperty("user.name")) throw Stop("PRIVATE_FILE_REQUIRED", 4)
+}
+private const val hidden = "[REDACTED]"
+object Secrets {
+    private val values = ConcurrentHashMap.newKeySet<String>()
+    private val key = Regex("(?i)cookie|authorization|api[-_]?key|token|password|passwd|secret|credential|session[-_]?id|bearer|auth[-_]?key")
+    private val line = Regex("""(?i)(?:set-cookie|cookie|authorization|x-api-key|\w*token|password|secret)\s*[:=]\s*[^\r\n]+""")
+    fun sensitive(name: String) = key.containsMatchIn(name)
+    fun add(value: String?) { if (!value.isNullOrBlank() && value != hidden) values.add(value) }
+    fun header(name: String, value: String) {
+        if (!sensitive(name)) return
+        add(value)
+        if (name.equals("Set-Cookie",true)) add(value.substringBefore(';').substringAfter('=', "").trim())
+        if (name.equals("Cookie",true)) value.split(';').forEach { add(it.substringAfter('=', "").trim()) }
+        if (name.contains("authorization",true)) add(value.substringAfter(' '))
+    }
+    fun clean(value: String): String {
+        var s = value
+        for (secret in values.sortedByDescending { it.length }) s = s.replace(secret, hidden)
+        return line.replace(s, hidden)
+    }
+    fun sanitize(elem: JsonElement): JsonElement = when {
+        elem.isJsonObject -> JsonObject().apply {
+            elem.asJsonObject.entrySet().forEach { (k,v) ->
+                val contractual = k in setOf("schemaVersion","engineBaseline","command","mode","stage","field","dialect","code","remediation","method")
+                add(k, when {
+                    contractual -> v
+                    sensitive(k) && v.isJsonPrimitive && v.asJsonPrimitive.isString -> JsonPrimitive(hidden)
+                    else -> sanitize(v)
+                })
+            }
+        }
+        elem.isJsonArray -> JsonArray().apply { elem.asJsonArray.forEach { add(sanitize(it)) } }
+        elem.isJsonPrimitive && elem.asJsonPrimitive.isString -> JsonPrimitive(clean(elem.asString))
+        else -> elem
+    }
+    fun url(raw: String): String {
+        val u = raw.toHttpUrlOrNull() ?: return hidden
+        return u.newBuilder().username("").password("").query(null).fragment(null).build().toString()
+    }
+    fun headers(map: Map<String,String>) = map.mapValues { (k,v) ->
+        header(k, v)
+        if (k.equals("Content-Type",true) || k.equals("Content-Length",true)) v else hidden
+    }
+}
+
+// Hold the kernel lock through response inspection; OS close recovers crashed owners.
+class SiteLocks(private val interval: Int, private val timeout: Int) {
+    private val gates = ConcurrentHashMap<String, Semaphore>()
+    private val dir by lazy {
+        val parent = System.getenv("LEGADO_CLI_LOCK_DIR") ?: "${System.getProperty("user.home")}/.local/state/legado-cli/locks"
+        val path = Path.of(parent)
+        Files.createDirectories(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
+        if (Files.isSymbolicLink(path) || Files.getOwner(path).name != System.getProperty("user.name") ||
+            Files.getPosixFilePermissions(path).any { !it.name.startsWith("OWNER_") }) throw Stop("UNSAFE_LOCK_DIR",4)
+        path
+    }
+    fun acquire(host: String): AutoCloseable {
+        val id = host.lowercase().trimEnd('.').sha256()
+        val gate = gates.computeIfAbsent(id) { Semaphore(1,true) }
+        val start = System.nanoTime()
+        if (!gate.tryAcquire(timeout.toLong(), TimeUnit.MILLISECONDS)) throw Stop("SITE_BUSY",4)
+        var file: FileChannel? = null
+        try {
+            val channel = FileChannel.open(dir.resolve(id),setOf(StandardOpenOption.CREATE, StandardOpenOption.READ,
+                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),PosixFilePermissions.asFileAttribute(privateMode))
+            file = channel
+            while (channel.tryLock() == null) {
+                if (elapsed(start) >= timeout) throw Stop("SITE_BUSY",4)
+                Thread.sleep(20)
+            }
+            val stamp = ByteBuffer.allocate(8)
+            if (channel.read(stamp, 0) == 8) {
+                val delay = stamp.getLong(0) + interval - System.currentTimeMillis()
+                if (delay in 1..interval.toLong()) Thread.sleep(delay)
+            }
+            Guard.check()
+            channel.write(stamp.clear().putLong(System.currentTimeMillis()).flip(), 0)
+            return AutoCloseable { try { channel.close() } finally { gate.release() } }
+        } catch (t: Throwable) {
+            file?.close(); gate.release(); throw t
+        }
+    }
+}
+val restrictedStatuses = setOf(401,403,407,429)
+val loginLocation = Regex("""(?i)(?:^|/)(?:login|signin|sign-in|log-in|passport/login)(?:[./?#;]|$)""")
+val challengePattern = Regex("""(?i)_cf_chl_opt|challenges\.css|cdn-cgi/challenge-platform|turnstile|challenges\.cloudflare\.com|just a moment\s*(?:\.{3}|…)|captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜索[验驗][证證]|搜[尋索]驗證|请完成安全验证|verify (?:that )?you are human|\bno-js\b|somework(?:[.\w-]*\.js)?|search_challenge""")
+val restrictedPattern = Regex("""(?is)<title[^>]*>\s*(?:403|429|access denied|forbidden|too many requests|(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|<input\b[^>]{0,512}\btype\s*=\s*["']?password\b|(?:请|請|必须|必須|需要|需)(?:先)?(?:登录|登入|登錄)|login required|(?:log in|sign in) to (?:continue|read|view)|error\s*(?:code)?\s*[:：]?\s*1015|^\s*(?:403 forbidden|429 too many requests|too many requests|访问过于频繁|请求过于频繁)\s*$""")
+class Budget(val args: Options) {
+    val max = args.number("max-requests",10,1)
+    val interval = args.number("min-interval-ms",1500,500)
+    val timeout = args.number("timeout-ms",15000,1)
+    private val redirects = args.number("max-redirects",5)
+    val counts = row("maxRequests" to max,"usedRequests" to 0,"jsNetworkCalls" to 0,"redirectHops" to 0,"minIntervalMs" to interval)
+    val remaining get() = max - (counts["usedRequests"] as Int)
+    val allowed = mutableSetOf<String>()
+    private val locks = SiteLocks(interval,timeout)
+    private fun inc(key: String) { counts[key] = (counts[key] as Int) + 1 }
+    private fun reject(code: String): Nothing = Guard.abort(Stop(code,4))
+    fun screen(status: Int, text: String = "", challenge: Boolean = false) {
+        if (challenge || challengePattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
+        if (status in restrictedStatuses || restrictedPattern.containsMatchIn(text)) reject("RESTRICTED_RESPONSE")
+    }
+    fun admit(raw: String, method: String, js: Boolean, redirect: Boolean, browser: Boolean = false): Lease {
+        Guard.check()
+        val url = raw.toHttpUrlOrNull() ?: reject("OFFLINE_BLOCKED")
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) reject("CREDENTIAL_IN_URL")
+        if (browser && !args.live && url.origin() !in allowed) reject("OFFLINE_BLOCKED")
+        if (args.live && !args.has("allow-high-risk") && highRisk(url.host)) reject("HIGH_RISK")
+        if (challengePattern.containsMatchIn(raw)) reject("CHALLENGE_REQUIRED")
+        synchronized(this) {
+            if (remaining <= 0) reject("BUDGET_EXCEEDED")
+            if (redirect && counts["redirectHops"] as Int >= redirects) reject("REDIRECT_LIMIT")
+        }
+        val lock = if (args.live) locks.acquire(url.host) else null
+        try {
+            synchronized(this) {
+                Guard.check()
+                if (remaining <= 0) reject("BUDGET_EXCEEDED")
+                if (redirect && counts["redirectHops"] as Int >= redirects) reject("REDIRECT_LIMIT")
+                inc("usedRequests"); if (redirect) inc("redirectHops"); if (js) inc("jsNetworkCalls")
+                val record = row("url" to Secrets.url(raw),"method" to method,"status" to 0,"charset" to "UTF-8",
+                    "requestHeaders" to emptyMap<String,String>(),"responseHeaders" to emptyMap<String,String>(),
+                    "startMs" to System.currentTimeMillis(),"elapsedMs" to 0,"js" to js,"redirect" to redirect,"webView" to browser)
+                Hooks.current?.requests?.add(record)
+                return Lease(record,lock)
+            }
+        } catch (t: Throwable) { lock?.close(); throw t }
+    }
+}
+class Lease(val record: Row, private val lock: AutoCloseable?): AutoCloseable {
+    private val start = System.nanoTime()
+    private val closed = AtomicBoolean()
+    override fun close() {
+        if (closed.compareAndSet(false,true)) {
+            record["elapsedMs"] = elapsed(start)
+            lock?.close()
+        }
+    }
+}

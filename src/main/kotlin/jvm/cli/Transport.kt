@@ -1,0 +1,177 @@
+package legado
+
+
+import com.google.gson.JsonObject
+import com.script.rhino.rhinoContextOrNull
+import io.legado.app.help.http.CookieManager
+import io.legado.app.utils.EncodingDetect
+import okhttp3.*
+import okhttp3.Headers
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import java.io.*
+import java.net.*
+import java.security.Permission
+import java.util.concurrent.TimeUnit
+
+// A raw socket or DNS lookup from a rule is never a second egress path. Pinned to JDK 21.
+private object Egress : SecurityManager() {
+    // OkHttp 5 can move a connect onto its fast-fallback worker.
+    private val ports = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicInteger>()
+    fun proceed(chain: Interceptor.Chain, request: Request): Response {
+        val port = request.url.port
+        ports.computeIfAbsent(port) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
+        try { return chain.proceed(request) } finally { ports.getValue(port).decrementAndGet() }
+    }
+    override fun checkPermission(p: Permission) {
+        if (p.name == "setSecurityManager" || p.name == "setFactory") unsupported("JVM.security")
+    }
+    override fun checkConnect(host: String, port: Int) {
+        if (port == -1 && (host == "127.0.0.1" || host == "0:0:0:0:0:0:0:1" || host == "::1")) return
+        val admitted = if (port == -1) ports.values.any { it.get() > 0 } else (ports[port]?.get() ?: 0) > 0
+        if (!admitted || classContext.none { it.name.startsWith("okhttp3.internal.connection.") }) unsupported("unmediatedNetwork")
+    }
+    override fun checkConnect(host: String, port: Int, context: Any?) = checkConnect(host,port)
+    override fun checkExec(cmd: String) {
+        if (cmd != Browser.executable.toString()) unsupported("process")
+    }
+}
+
+object Transport {
+    lateinit var budget: Budget
+    private lateinit var responses: JsonObject
+    lateinit var origin: String
+    private val base by lazy { OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+        .fastFallback(false).retryOnConnectionFailure(false).proxy(Proxy.NO_PROXY).callTimeout(budget.timeout.toLong(),TimeUnit.MILLISECONDS)
+        .connectTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).readTimeout(budget.timeout.toLong(),TimeUnit.MILLISECONDS).build() }
+    private val normal by lazy { build(false) }
+    private val script by lazy { build(true) }
+    fun client() = if (rhinoContextOrNull == null) normal else script
+    fun setup(b: Budget, fixtures: JsonObject, source: Source) {
+        budget = b
+        responses = fixtures.obj("responses")
+        origin = runCatching { source.url.substringBefore(',').toHttpUrl().origin() }.getOrDefault("")
+        fixtures.getAsJsonArray("allowedOrigins")?.forEach { item ->
+            val u = item.asString.toHttpUrl()
+            requireArg(u.host in listOf("127.0.0.1","::1") && u.encodedPath == "/" && u.username.isEmpty() && u.password.isEmpty())
+            budget.allowed += u.origin()
+        }
+        URL.setURLStreamHandlerFactory { protocol ->
+            if (protocol != "http" && protocol != "https") null else object: URLStreamHandler() {
+                override fun getDefaultPort() = if (protocol == "https") 443 else 80
+                override fun openConnection(url: URL) = JsoupConnection(url)
+                override fun openConnection(url: URL, proxy: Proxy) = openConnection(url)
+            }
+        }
+        System.setSecurityManager(Egress)
+    }
+    private fun build(js: Boolean) = base.newBuilder().addInterceptor { chain ->
+        try { exchange(chain,js) } catch (s: Stop) { throw IOException(s.code,s) }
+    }.build()
+    private fun fixture(req: Request): Response {
+        val url = req.url.toString()
+        val hit = responses["${req.method} $url"] ?: responses[url] ?: Guard.abort(Stop("FIXTURE_MISS",5))
+        val entry = if (hit.isJsonPrimitive) JsonObject().apply { add("body",hit) } else hit.asJsonObject
+        val headers = Headers.Builder()
+        for ((k,v) in entry.obj("headers").entrySet()) {
+            if (v.isJsonArray) v.asJsonArray.forEach { headers.addUnsafeNonAscii(k,it.asString) }
+            else headers.addUnsafeNonAscii(k,v.asString)
+        }
+        val mime = headers["Content-Type"]?.substringBefore(';') ?: "text/html"
+        val bytes = if (entry.has("base64")) java.util.Base64.getDecoder().decode(entry.str("base64")) else entry.str("body").toByteArray()
+        return Response.Builder().request(req).protocol(Protocol.HTTP_1_1).message("Fixture")
+            .headers(headers.build()).code(entry.get("status")?.asInt ?: 200)
+            .body(bytes.toResponseBody("$mime; charset=utf-8".toMediaTypeOrNull())).build()
+    }
+    private fun exchange(chain: Interceptor.Chain, js: Boolean): Response {
+        var request = chain.request()
+        var prior: Response? = null
+        val anonymous = budget.args.anonymous
+        val useCookies = !anonymous && request.header(CookieManager.cookieJarHeader) == "1"
+        val follow = request.tag(JsoupConnection::class.java) == null
+        while (true) {
+            val url = request.url
+            val builder = request.newBuilder().removeHeader(CookieManager.cookieJarHeader)
+            if (budget.args.live) builder.header("Connection", "close")
+            if (anonymous || url.origin() != origin) {
+                for (name in request.headers.names().filter(Secrets::sensitive)) {
+                    Secrets.header(name, request.header(name).orEmpty())
+                    builder.removeHeader(name)
+                }
+            } else Session.headers.forEach { (key,value) -> builder.header(key,value) }
+            val outgoing = if (useCookies) CookieManager.loadRequest(builder.build()) else builder.build()
+            val lease = budget.admit(url.toString(),request.method,js,prior != null)
+            lease.use {
+                val log = it.record
+                log["requestHeaders"] = Secrets.headers(outgoing.headers.toMap())
+                val response = try {
+                    if (budget.args.live) Egress.proceed(chain,outgoing) else fixture(outgoing)
+                } catch (error: IOException) {
+                    log["error"] = error.javaClass.simpleName
+                    Guard.abort(Stop("NETWORK_ERROR",5))
+                }
+                response.use { res ->
+                    log["status"] = res.code
+                    log["responseHeaders"] = Secrets.headers(res.headers.toMap())
+                    res.headers("Set-Cookie").forEach { value -> Secrets.header("Set-Cookie",value) }
+                    val location = res.header("Location").orEmpty()
+                    budget.screen(res.code,location,res.header("cf-mitigated").equals("challenge",true))
+                    if (res.isRedirect && loginLocation.containsMatchIn(location)) Guard.abort(Stop("RESTRICTED_RESPONSE",4))
+                    val stream = res.body.byteStream()
+                    val bytes = stream.readNBytes(16 * 1024 * 1024 + 1)
+                    if (bytes.size > 16 * 1024 * 1024) Guard.abort(Stop("RESPONSE_LIMIT",4))
+                    val type = res.body.contentType()
+                    if (type == null || type.type == "text" || type.subtype.contains("json") || type.subtype.contains("xml") || type.subtype.contains("javascript")) {
+                        val charset = type?.charset() ?: charset(EncodingDetect.getHtmlEncode(bytes))
+                        log["charset"] = charset.name()
+                        budget.screen(res.code, String(bytes,charset))
+                    }
+                    if (useCookies) {
+                        CookieManager.saveResponse(res)
+                        Session.observe(url, res.headers)
+                    }
+                    val next = if (follow && res.isRedirect && location.isNotEmpty()) url.resolve(location) else null
+                    val clean = res.newBuilder().priorResponse(prior)
+                    if (anonymous) clean.removeHeader("Set-Cookie").removeHeader("Set-Cookie2").networkResponse(null)
+                    if (next == null) return clean.body(bytes.toResponseBody(type)).build()
+                    prior = clean.body(ByteArray(0).toResponseBody()).networkResponse(null).cacheResponse(null).build()
+                    request = request.newBuilder().url(next).apply {
+                        if (url.origin() != next.origin()) request.headers.names().forEach(::removeHeader)
+                        if (res.code !in listOf(307,308) && request.method != "HEAD") {
+                            get(); removeHeader("Content-Type"); removeHeader("Content-Length")
+                        }
+                    }.build()
+                }
+            }
+        }
+    }
+    // JsExtensions.get/head/post use Jsoup's URLConnection, not the app's OkHttp singleton.
+    private class JsoupConnection(url: URL): HttpURLConnection(url) {
+        private val buffer = ByteArrayOutputStream()
+        private val response by lazy {
+            val builder = Request.Builder().url(url).tag(JsoupConnection::class.java,this)
+            requestProperties.forEach { (k,v) -> v.forEach { builder.addHeader(k,it) } }
+            val body = if (method == "POST" || doOutput) buffer.toByteArray().toRequestBody() else null
+            script.newCall(builder.method(method,body).build()).execute()
+        }
+        override fun getOutputStream() = buffer
+        override fun connect() { if (!doOutput) responseCode = response.code }
+        override fun getInputStream() = response.body.byteStream()
+        override fun getResponseCode() = response.code
+        override fun getResponseMessage() = response.message
+        override fun getErrorStream() = if (response.code >= 400) inputStream else null
+        override fun getHeaderField(name: String?) = name?.let { response.header(it) }
+        override fun getHeaderFieldKey(n: Int) = if (n in 1..response.headers.size) response.headers.name(n-1) else null
+        override fun getHeaderField(n: Int) = when (n) {
+            0 -> "HTTP/1.1 ${response.code} ${response.message}"
+            in 1..response.headers.size -> response.headers.value(n-1)
+            else -> null
+        }
+        override fun disconnect() { response.close() }
+        override fun usingProxy() = false
+    }
+}

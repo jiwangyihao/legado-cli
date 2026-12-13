@@ -1,0 +1,80 @@
+package legado
+
+import com.script.rhino.RhinoClassShutter
+import com.script.rhino.RhinoScriptEngine
+import io.legado.app.model.analyzeRule.*
+import org.junit.jupiter.api.Assertions.*
+import org.junit.jupiter.api.Test
+import java.awt.Font
+import java.nio.ByteBuffer
+
+class KernelTest {
+    @Test fun engine() {
+        val rule = AnalyzeRule().setContent("<b>book</b>")
+        assertTrue(RhinoClassShutter.visibleToScripts("java.lang.String"))
+        assertFalse(RhinoClassShutter.visibleToScripts("java.lang.Runtime"))
+        assertEquals("book!", rule.getString("tag.b@text@js:result + '!'"))
+        assertEquals("YQ==", rule.evalJS("java.base64Encode('a')").toString())
+        println("${RhinoScriptEngine::class.java.protectionDomain.codeSource.location} Rhino ${org.mozilla.javascript.Context::class.java.protectionDomain.codeSource.location}")
+    }
+    @Test fun dialects() {
+        val html = "<div><a href='/x'>Title</a></div>"
+        val rule = AnalyzeRule().setContent(html)
+        assertEquals("Title", rule.getString("tag.a@text"))
+        assertEquals("Title", rule.getString("//a/text()"))
+        assertEquals("Title", rule.setContent("""{"title":"Title"}""").getString("$.title"))
+        assertEquals(listOf("id=23", "23"), AnalyzeByRegex.getElement("id=23", arrayOf("id=([0-9]+)")))
+    }
+    @Test fun syntheticFont() {
+        val bytes = triangleFont()
+        val independent = Font.createFont(Font.TRUETYPE_FONT, bytes.inputStream())
+        assertEquals(2, independent.numGlyphs)
+        assertTrue(independent.canDisplay('A'))
+        val font = requireNotNull(AnalyzeRule().queryTTF(bytes, false))
+        assertEquals(1, font.getGlyfIdByUnicode(65))
+        val outline = "0,0|50,100|50,-100"
+        assertEquals(outline, font.getGlyfByUnicode(65))
+        assertEquals(65, font.getUnicodeByGlyf(outline))
+        assertNull(font.getGlyfByUnicode(66))
+        println("QueryTTF ${bytes.size} B U+0041 -> 1 -> $outline -> U+0041")
+    }
+}
+
+// Two glyphs: .notdef (empty) and an original, clockwise, on-curve triangle.
+private fun triangleFont(): ByteArray {
+    fun words(vararg values: Int) = ByteBuffer.allocate(2 * values.size).apply {
+        for (value in values) putShort(value.toShort())
+    }.array()
+    val name = "Triangle".toByteArray(Charsets.UTF_16BE)
+    val tables = sortedMapOf(
+        "OS/2" to ByteBuffer.allocate(78).apply {
+            putShort(2, 120); putShort(4, 400); putShort(6, 5); putShort(62, 64)
+            putShort(64, 65); putShort(66, 65); putShort(68, 800); putShort(70, -200)
+            putShort(74, 800); putShort(76, 200)
+        }.array(),
+        "cmap" to words(0,1, 3,1,0,12, 4,32,0,4,4,1,0, 65,65535,0, 65,65535, -64,1,0,0),
+        "glyf" to words(1,0,0,100,100,2,0) + byteArrayOf(0x31,0x37,0x17,50,50,100,100,0),
+        "head" to words(1,0,1,0,0,0,0x5f0f,0x3cf5,3,1000,0,0,0,0,0,0,0,0,0,0,100,100,0,8,2,0,0),
+        "hhea" to words(1,0,800,-200,0,120,0,20,100,1,0,0,0,0,0,0,0,2),
+        "hmtx" to words(120,0,120,0),
+        "loca" to words(0,0,11),
+        "maxp" to words(1,0,2,3,1,0,0,1,0,0,0,0,0,0,0,0),
+        "name" to words(0,3,42) + listOf(1,4,6).flatMap { words(3,1,0x409,it,name.size,0).toList() }.toByteArray() + name,
+        "post" to words(3,0) + ByteArray(28)
+    )
+    fun padded(n: Int) = (n + 3) and -4
+    fun sum(b: ByteBuffer) = (0 until b.capacity() step 4).sumOf { b.getInt(it) }
+    var offset = 12 + 16 * tables.size
+    val buf = ByteBuffer.allocate(offset + tables.values.sumOf { padded(it.size) })
+    buf.put(words(1,0,tables.size,128,3,32))
+    var adjustment = 0
+    for ((tag, data) in tables) {
+        if (tag == "head") adjustment = offset + 8
+        val block = ByteBuffer.wrap(data.copyOf(padded(data.size)))
+        buf.put(tag.toByteArray()).putInt(sum(block)).putInt(offset).putInt(data.size)
+        buf.put(offset, block.array())
+        offset += block.capacity()
+    }
+    buf.putInt(adjustment, 0xb1b0afba.toInt() - sum(buf))
+    return buf.array()
+}

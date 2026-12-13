@@ -1,0 +1,138 @@
+package legado
+
+import com.google.gson.JsonObject
+import com.sun.net.httpserver.HttpExchange
+import com.sun.net.httpserver.HttpServer
+import io.legado.app.help.http.BackstageWebView
+import io.legado.app.help.http.StrResponse
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.InetSocketAddress
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.*
+
+private class Admission(private val budget: Budget, private val js: Boolean) : AutoCloseable {
+    private val token = UUID.randomUUID().toString() + UUID.randomUUID()
+    private val server = HttpServer.create(InetSocketAddress("127.0.0.1",0),4)
+    private val pool = Executors.newFixedThreadPool(4)
+    private val leases = ConcurrentHashMap<String,Lease>()
+    val config = row("admissionToken" to token,"admissionUrl" to "http://127.0.0.1:${server.address.port}/admit",
+        "remainingRequests" to budget.remaining,"minIntervalMs" to budget.interval)
+    init {
+        server.executor = pool
+        server.createContext("/admit") { exchange -> exchange.use { call(it) } }
+        server.start()
+    }
+    private fun call(x: HttpExchange) {
+        val auth = x.requestHeaders.getFirst("Authorization").orEmpty()
+        if (x.requestMethod != "POST" || x.requestURI.path != "/admit" ||
+            !MessageDigest.isEqual(auth.toByteArray(),"Bearer $token".toByteArray())) {
+            x.sendResponseHeaders(403,-1); return
+        }
+        val answer = try {
+            val msg = json.fromJson(String(x.requestBody.readNBytes(65536)),JsonObject::class.java)
+            when (msg.str("op")) {
+                "admit" -> {
+                    val id = UUID.randomUUID().toString()
+                    val url = msg.str("url")
+                    val uri = url.toHttpUrlOrNull() ?: throw Stop("OFFLINE_BLOCKED",4)
+                    if (uri.host == "127.0.0.1" && uri.port == server.address.port) throw Stop("OFFLINE_BLOCKED",4)
+                    leases[id] = budget.admit(url,msg.str("method"),js,msg["redirect"].asBoolean,true)
+                    row("ok" to true,"allowed" to true,"requestId" to id,"remainingRequests" to budget.remaining)
+                }
+                "release" -> {
+                    val lease = leases.remove(msg.str("requestId")) ?: throw Stop("ERROR",5)
+                    lease.use {
+                        val status = msg["status"].asInt
+                        it.record["status"] = status
+                        if (msg.str("reason") == "RESTRICTED_RESPONSE") Guard.abort(Stop("RESTRICTED_RESPONSE",4))
+                        budget.screen(status,challenge = msg["challenge"].asBoolean && status !in restrictedStatuses)
+                    }
+                    row("ok" to true)
+                }
+                else -> throw Stop("ERROR",5)
+            }
+        } catch (error: Exception) {
+            row("ok" to false,"allowed" to false,"status" to ((error as? Stop)?.code ?: "ERROR"))
+        }
+        val body = json.toJson(answer).toByteArray()
+        x.responseHeaders.set("Content-Type","application/json")
+        x.sendResponseHeaders(if (answer["ok"] == true) 200 else 403,body.size.toLong())
+        x.responseBody.write(body)
+    }
+    override fun close() {
+        server.stop(0); pool.shutdownNow(); pool.awaitTermination(2,TimeUnit.SECONDS)
+        leases.values.forEach { it.close() }
+    }
+}
+object Browser {
+    val executable = Path.of(System.getProperty("legado.home","."),"webview-bridge/bin/legado-webview-bridge").toAbsolutePath()
+    private val budget get() = Transport.budget
+    private val ua by lazy { call(row("op" to "getWebViewUA"),budget.timeout).str("effectiveUserAgent").ifBlank { unsupported("getWebViewUA") } }
+    fun userAgent() = ua
+    private fun call(request: Row, timeout: Int): JsonObject {
+        Guard.check()
+        if (!Files.isExecutable(executable)) unsupported("webView")
+        val process = ProcessBuilder(executable.toString()).apply {
+            environment().keys.removeIf { it.startsWith("LEGADO_CLI_CRED_") }
+            redirectError(ProcessBuilder.Redirect.DISCARD)
+        }.start()
+        val read = CompletableFuture.supplyAsync { process.inputStream.use { it.readNBytes(32*1024*1024) } }
+        try {
+            process.outputStream.bufferedWriter().use { json.toJson(request,it) }
+            if (!process.waitFor(timeout.toLong()+6000,TimeUnit.MILLISECONDS)) Guard.abort(Stop("TIMEOUT",5))
+            val reply = json.fromJson(String(read.get(2,TimeUnit.SECONDS)),JsonObject::class.java) ?: unsupported("webView")
+            Guard.check()
+            if (reply["ok"]?.asBoolean != true) {
+                val status = reply.str("status")
+                when (status) {
+                    "CHALLENGE_REQUIRED","RESTRICTED_RESPONSE","BUDGET_EXCEEDED","OFFLINE_BLOCKED" -> Guard.abort(Stop(status,4))
+                    "TIMEOUT" -> Guard.abort(Stop(status,5))
+                    else -> Guard.abort(Stop("WEBVIEW_ERROR",5))
+                }
+            }
+            return reply
+        } finally {
+            if (process.isAlive) {
+                process.destroy()
+                if (!process.waitFor(3,TimeUnit.SECONDS)) {
+                    process.descendants().forEach { it.destroyForcibly() }
+                    process.destroyForcibly().waitFor()
+                }
+            }
+        }
+    }
+    fun load(view: BackstageWebView): StrResponse {
+        if (budget.args.anonymous) Guard.abort(Stop("ANONYMOUS_WEBVIEW_BLOCKED",4))
+        val url = view.url?.takeIf { it.isNotBlank() } ?: view.tag ?: "about:blank"
+        val timeout = minOf(view.timeout,budget.timeout.toLong()).toInt()
+        val headers = view.headerMap.orEmpty().toMutableMap()
+        headers.remove("CookieJar")
+        headers.entries.removeIf { it.key.equals("User-Agent",true) && it.value == io.legado.app.help.config.AppConfig.userAgent }
+        if (url.toHttpUrlOrNull()?.origin() == Transport.origin) headers.putAll(Session.headers)
+        headers.forEach(Secrets::header)
+        val script = if (view.isRule && view.result != null) "window.result=${json.toJson(view.result)};\n${view.javaScript}" else view.javaScript
+        val js = com.script.rhino.rhinoContextOrNull != null
+        val res = Admission(budget,js).use { admission ->
+            call(row("op" to "load","url" to url,"baseUrl" to url,"html" to view.html,"javaScript" to script,
+                "headers" to headers,"cookies" to Session.outgoing(url),"sourceRegex" to view.sourceRegex.orEmpty(),
+                "overrideUrlRegex" to view.overrideUrlRegex.orEmpty(),"delayTimeMs" to view.delayTime,"timeoutMs" to timeout,
+                "encoding" to "UTF-8","budget" to admission.config,"allowedOrigins" to budget.allowed,
+                "mode" to if (budget.args.live) "live" else "offline"),timeout)
+        }
+        val finalUrl = res.str("finalUrl").ifBlank { url }
+        res.getAsJsonArray("cookies")?.let { Session.sync(finalUrl,it.map { c -> c.asJsonObject }) }
+        val diag = res.obj("diagnostics")
+        Hooks.current?.web?.add(row("headless" to diag.get("headless"),"admittedRequests" to diag.get("admittedRequests"),
+            "redirectHops" to diag.get("redirectHops"),"cookieCount" to res.getAsJsonArray("cookies")?.size()))
+        val body = when {
+            !view.sourceRegex.isNullOrEmpty() -> res.str("matchedSourceUrl")
+            !view.overrideUrlRegex.isNullOrEmpty() -> res.str("matchedOverrideUrl")
+            !script.isNullOrBlank() -> res.str("jsResult")
+            else -> res.str("body")
+        }
+        return StrResponse(finalUrl,body)
+    }
+}

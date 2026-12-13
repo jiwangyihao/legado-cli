@@ -1,0 +1,286 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Android WebView device settings and BackstageWebView page lifecycle."""
+import base64
+import json
+import re
+import time
+from urllib.parse import urlsplit
+
+from gate import Gate, HOP_HEADERS, SIGNALS, Stop, detect, origin
+
+
+OUTER_HTML = 'document.documentElement.outerHTML'
+COOKIE_FIELDS = ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite')
+
+
+def configure(cdp, request, response, version):
+    profile = request.get('deviceProfile') or {}
+    viewport = profile.get('viewport') or {'width': 412, 'height': 915}
+    android = str(profile.get('androidVersion', '14'))
+    chrome = profile.get('chromeVersion') or version
+    locale = profile.get('locale', 'zh-CN')
+    headers = {k.lower(): v for k, v in (request.get('headers') or {}).items()}
+    ua = headers.get('user-agent', (
+        f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
+        f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36'))
+    mobile = profile.get('isMobile', True)
+    brands = ['Chromium', 'Android WebView']
+    major = chrome.split('.')[0]
+    metadata = dict(brands=[dict(brand=b, version=major) for b in brands],
+                    fullVersionList=[dict(brand=b, version=chrome) for b in brands],
+                    platform='Android', platformVersion=android, architecture='arm',
+                    model='Pixel 8', mobile=mobile, bitness='64')
+    cdp.call('Emulation.setDeviceMetricsOverride', **viewport, screenWidth=viewport['width'],
+             screenHeight=viewport['height'], mobile=mobile,
+             deviceScaleFactor=profile.get('deviceScaleFactor', 2.625))
+    cdp.call('Emulation.setTouchEmulationEnabled', enabled=profile.get('hasTouch', True), maxTouchPoints=5)
+    cdp.call('Emulation.setTimezoneOverride', timezoneId=profile.get('timezoneId', 'Asia/Shanghai'))
+    cdp.call('Emulation.setLocaleOverride', locale=locale)
+    cdp.call('Emulation.setUserAgentOverride', userAgent=ua, userAgentMetadata=metadata,
+             acceptLanguage=locale, platform='Linux armv8l')
+    response['effectiveUserAgent'] = ua
+    response['clientHints'] = {
+        'Sec-CH-UA': ', '.join(f'"{b}";v="{major}"' for b in brands),
+        'Sec-CH-UA-Mobile': '?1' if mobile else '?0', 'Sec-CH-UA-Platform': '"Android"',
+    }
+    return headers
+
+
+def _pattern(value):
+    return re.compile(value) if value and value.strip() else None
+
+
+def _cookie(c):
+    return {key: c[key] for key in COOKIE_FIELDS if c.get(key) is not None}
+
+
+# Passive DOM observer in an isolated world. No input events, page overrides or
+# access to the admission token. Send only a constant signal name to the host.
+OBSERVER = '''(() => {
+  const signals = Object.entries(%s).map(([name, src]) => [name, new RegExp(src, 'i')]);
+  const check = node => {
+    const text = node.outerHTML || node.textContent || '';
+    for (const [name, re] of signals) if (re.test(text)) { reportChallenge(name); break; }
+  };
+  new MutationObserver(changes => {
+    for (const m of changes) {
+      if (m.type === 'childList') m.addedNodes.forEach(check);
+      else check(m.target);
+    }
+  }).observe(document, {childList: true, subtree: true, attributes: true, characterData: true});
+})();''' % json.dumps(SIGNALS)
+
+
+class RequestPairing:
+    """Join ambiguous Fetch pauses with Network metadata, in either CDP event order."""
+
+    def __init__(self):
+        self.types = {}
+        self.waiting = {}
+
+    def receive(self, method, event):
+        if method == 'Network.requestWillBeSent':
+            key = event['requestId']
+            kind = event.get('type')
+            if kind not in ('XHR', 'Fetch'):
+                return None
+            pause = self.waiting.pop(key, None)
+            if pause is None:
+                self.types[key] = kind
+                return None
+        else:
+            pause = event
+            key = pause.get('networkId')
+            # Fetch.requestPaused can report both fetch() and XMLHttpRequest as XHR.
+            if not key or pause['resourceType'] != 'XHR':
+                return pause
+            kind = self.types.pop(key, None)
+            if kind is None:
+                self.waiting[key] = pause
+                return None
+        pause['resourceType'] = kind
+        return pause
+
+    def discard(self, key):
+        self.types.pop(key, None)
+        self.waiting.pop(key, None)
+
+
+class WebView:
+    def __init__(self, cdp, req, response, headers):
+        self.cdp = cdp
+        self.result = response
+        self.stats = response['diagnostics']
+        self.gate = Gate(req, self.stats)
+        self.html = req.get('html')
+        self.url = ((req.get('baseUrl') or req.get('url') or 'http://127.0.0.1/')
+                    if self.html else req['url'])
+        self.headers = headers
+        self.source = _pattern(req.get('sourceRegex'))
+        self.override = _pattern(req.get('overrideUrlRegex'))
+        self.sniff = bool(self.source or self.override)
+        self.js = req.get('javaScript')
+        delay = max(0, int(req.get('delayTimeMs') or 0))
+        if self.js is None and delay == 0:
+            delay = 900
+        self.delay = (100 + delay) / 1000
+        self.due = self.evaluation = self.loader = None
+        self.retry = 0
+        self.first = True
+        self.requests = RequestPairing()
+        self.inject(req.get('cookies') or [])
+
+    def inject(self, cookies):
+        params = []
+        for cookie in cookies:
+            item = _cookie(cookie)
+            if not item.get('domain'):
+                item['url'] = self.url
+            item.setdefault('path', '/')
+            params.append(item)
+        for pair in self.headers.pop('cookie', '').split(';'):
+            name, sep, value = pair.strip().partition('=')
+            if name and sep:
+                params.append(dict(name=name.strip(), value=value.strip(), url=self.url, path='/'))
+        if params:
+            self.cdp.call('Network.setCookies', cookies=params)
+
+    def outgoing(self, request, initial):
+        headers = {k.lower(): v for k, v in request['headers'].items()}
+        if initial:
+            headers.update(self.headers)
+        for key in HOP_HEADERS | {'host', 'cookie', 'accept-encoding'}:
+            headers.pop(key, None)
+        headers['user-agent'] = self.result['effectiveUserAgent']
+        headers.update({k.lower(): v for k, v in self.result['clientHints'].items()})
+        # Fetch pauses before the network service appends cookies. Use Chromium's
+        # path/domain/expiry/HttpOnly filtering, never a raw Cookie header replay.
+        if origin(request['url']) == origin(self.result['finalUrl'] or self.url):
+            cookies = self.cdp.call('Network.getCookies', urls=[request['url']])['cookies']
+            if cookies:
+                headers['cookie'] = '; '.join(c['name'] + '=' + c['value'] for c in cookies)
+        return headers
+
+    def paused(self, event):
+        req, kind = event['request'], event['resourceType']
+        url, rid = req['url'], event['requestId']
+        main = kind == 'Document' and event['frameId'] == self.frame
+        first = main and self.first
+        if main:
+            self.first = False
+        if first and self.html:
+            detect(self.html)
+            data = self.html.encode(self.gate.encoding)
+            reply = dict(responseCode=200, responseHeaders=[dict(name='Content-Type',
+                         value='text/html; charset=' + self.gate.encoding)], body=base64.b64encode(data).decode())
+        else:
+            self.gate.check(url)
+            if not first and kind == 'Document' and self.override and self.override.fullmatch(url):
+                self.result['matchedOverrideUrl'] = url
+                return True
+            if not first and self.source and self.source.fullmatch(url):
+                self.result['matchedSourceUrl'] = url
+                return True
+            if kind == 'Image' or (kind == 'Other' and urlsplit(url).path == '/favicon.ico'):
+                self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='BlockedByClient')
+                return False
+            headers = self.outgoing(req, first)
+            reply = self.gate.exchange(req, headers, kind, bool(event.get('redirectedRequestId')))
+        if main:
+            self.stats['navigations'] += 1
+            self.result.update(httpStatus=reply['responseCode'], finalUrl=url)
+        self.cdp.call('Fetch.fulfillRequest', requestId=rid, **reply)
+        return False
+
+    def document(self):
+        value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result']['value']
+        detect(value)
+        return value
+
+    def evaluate(self):
+        self.due = None
+        body = self.document()
+        if not self.js or self.js == OUTER_HTML:
+            self.result.update(body=body, jsResult=body if self.js else None)
+            return not self.sniff
+        # Do not block the event pump: an awaited fetch or a sniffer-triggered
+        # navigation must itself pass through Fetch.requestPaused.
+        self.evaluation = self.cdp.send('Runtime.evaluate', expression=self.js, returnByValue=True,
+                                        awaitPromise=True, userGesture=False)
+        return False
+
+    def evaluated(self, message):
+        self.evaluation = None
+        if self.sniff:
+            return False
+        if 'error' in message or 'exceptionDetails' in message['result']:
+            raise Stop('ERROR')
+        value = message['result']['result'].get('value')
+        if value is None:
+            if self.retry > 30:
+                raise Stop('TIMEOUT')
+            self.retry += 1
+            self.due = time.monotonic() + min(self.retry, 5) * .2
+            return False
+        self.result['body'] = self.document()
+        self.result['jsResult'] = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
+        return True
+
+    def handle(self, message):
+        if self.evaluation and message.get('id') == self.evaluation:
+            return self.evaluated(message)
+        if message.get('id') == self.navigation and ('error' in message or message['result'].get('errorText')):
+            raise Stop('ERROR')
+        method, p = message.get('method'), message.get('params', {})
+        if method in ('Network.loadingFinished', 'Network.loadingFailed'):
+            self.requests.discard(p['requestId'])
+        if method in ('Network.requestWillBeSent', 'Fetch.requestPaused'):
+            p = self.requests.receive(method, p)
+            if p is None:
+                return False
+            try:
+                return self.paused(p)
+            except Stop:
+                self.stats['blockedRequests'] += 1
+                # Do not resume the renderer on denial, even for one event loop turn.
+                raise
+        if method == 'Page.frameNavigated' and p['frame']['id'] == self.frame:
+            self.loader = p['frame']['loaderId']
+            self.result['finalUrl'] = p['frame']['url']
+        elif method == 'Page.frameStartedLoading' and p['frameId'] == self.frame:
+            self.due = self.evaluation = None
+        elif method == 'Page.lifecycleEvent' and p['name'] == 'load' and p['loaderId'] == self.loader:
+            if not self.sniff or self.js:
+                self.due = time.monotonic() + self.delay
+        elif method == 'Runtime.bindingCalled' and p['name'] == 'reportChallenge' and p['payload'] in SIGNALS:
+            raise Stop('CHALLENGE_REQUIRED', p['payload'])
+        elif method == 'Page.javascriptDialogOpening':
+            detect(p['message'])
+            self.cdp.call('Page.handleJavaScriptDialog', accept=False)
+        elif method == 'Network.webSocketCreated':
+            raise Stop('OFFLINE_BLOCKED')
+        elif method == 'Inspector.targetCrashed':
+            raise Stop('ERROR')
+        return False
+
+    def load(self):
+        cdp = self.cdp
+        origin(self.url)
+        cdp.call('Page.enable')
+        cdp.call('Network.enable')
+        cdp.call('Network.setBypassServiceWorker', bypass=True)
+        cdp.call('Network.setCacheDisabled', cacheDisabled=True)
+        cdp.call('Runtime.enable')
+        cdp.call('Runtime.addBinding', name='reportChallenge', executionContextName='challenge-monitor')
+        cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
+        cdp.call('Page.setLifecycleEventsEnabled', enabled=True)
+        self.frame = cdp.call('Page.getFrameTree')['frameTree']['frame']['id']
+        cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
+        self.navigation = cdp.send('Page.navigate', url=self.url)
+        while True:
+            wait = None if self.due is None else max(0, self.due - time.monotonic())
+            message = cdp.event(wait)
+            finished = self.evaluate() if message is None else self.handle(message)
+            if finished:
+                break
+        self.result['cookies'] = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]

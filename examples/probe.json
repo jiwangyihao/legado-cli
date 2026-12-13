@@ -1,0 +1,20 @@
+{
+  "query": "River",
+  "source": {
+    "bookSourceName": "Reading room",
+    "bookSourceUrl": "https://library.invalid/",
+    "searchUrl": "/search?q={{key}}",
+    "exploreUrl": "New::/new",
+    "ruleSearch": {"bookList": "class.entry", "name": "tag.a@text", "bookUrl": "tag.a@href"},
+    "ruleBookInfo": {"name": "tag.h1@text", "author": "class.author@text", "tocUrl": "id.toc@href"},
+    "ruleToc": {"chapterList": "class.chapter", "chapterName": "text", "chapterUrl": "href"},
+    "ruleContent": {"content": "tag.article@text"}
+  },
+  "responses": {
+    "https://library.invalid/search?q=River": "<div class='entry'><a href='/book'>River</a></div>",
+    "https://library.invalid/book": "<h1>River</h1><span class='author'>Lee</span><a id='toc' href='/chapters'>Contents</a>",
+    "https://library.invalid/chapters": "<a class='chapter' href='/read/1'>Upstream</a>",
+    "https://library.invalid/read/1": "<article>The river starts here.</article>",
+    "https://library.invalid/new": "<div class='entry'><a href='/next'>Estuary</a></div>"
+  }
+}
