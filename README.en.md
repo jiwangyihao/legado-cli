@@ -1,3 +1,4 @@
+
 # legado-cli · [简体中文](README.md)
 
 Ask your AI coding assistant to write or repair Legado book sources and test **search → book details → chapter list → chapter text** without a phone emulator.
@@ -7,7 +8,7 @@ Ask your AI coding assistant to write or repair Legado book sources and test **s
 ```sh
 npx skills add jiwangyihao/legado-cli
 ```
-**This installs only the Skill that teaches your assistant to write and fix sources.** It does not install the CLI or fetch submodules. To let the assistant run tests, use the three lines in step 2.
+**This installs only the Skill that teaches your assistant to write and fix sources.** It does not install the CLI or fetch submodules. To let the assistant run tests, run the one-line prebuilt installer in step 2.
 
 | Assistant | Append to the command above | Or copy the entire `skills/legado-cli/` folder into |
 |---|---|---|
@@ -18,12 +19,11 @@ npx skills add jiwangyihao/legado-cli
 | OpenClaw | `-a openclaw` | `~/.openclaw/skills/` |
 | OMP | Copy or symlink manually | `~/.omp/agent/skills/` |
 
-## 2. Install the test tool (Linux)
+## 2. Install the prebuilt CLI in one line (Java 21 runtime only)
 ```sh
-git clone --recurse-submodules https://github.com/jiwangyihao/legado-cli.git
-cd legado-cli && ./gradlew installDist
-export PATH="$PWD/bin:$PATH"
+curl -fsSL https://github.com/jiwangyihao/legado-cli/releases/latest/download/install.sh | sh
 ```
+No `git clone`, no submodules, no Gradle, and no Bubblewrap (`bwrap`) required. The installer verifies `SHA256SUMS.txt`, unpacks to `~/.local/lib/legado-cli`, and symlinks `~/.local/bin/legado-cli` (the release archive also includes `bin/legado-cli.cmd` for Windows; optional WebView auto-discovers installed Chrome, Chromium or Edge). For source builds, see the [Development guide](docs/DEVELOPMENT.md).
 
 **Start a new chat and try one of these prompts:**
 - Use legado-cli to find out why `esjzone.json` returns no books. Reproduce it offline with my sample pages, change only the broken rule and test through chapter text.
@@ -33,21 +33,22 @@ export PATH="$PWD/bin:$PATH"
 
 **In your assistant:** `npx` requires Node.js. Choose the assistant and installation scope when prompted. If you installed just for one project, start the chat in that project. For manual installs, check that the destination contains both `legado-cli/SKILL.md` and `legado-cli/references/`. Client versions differ; see the [installer’s agent list](https://github.com/vercel-labs/skills/blob/main/docs/agents.md).
 
-**In the terminal:** the build requires Git and JDK 21. From the `legado-cli` directory you just cloned, run:
+**In the terminal:** running requires only a Java 21 runtime (JRE 21 — no JDK or Gradle). From any directory, run:
 
 ```sh
+export PATH="$HOME/.local/bin:$PATH"
 legado-cli --version
-legado-cli replay examples/probe.json --skip-explore --pretty
+legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explore --pretty
 ```
 
-Look for `legado-cli 0.1.0`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
+Look for `legado-cli 0.1.1`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
 
-`export PATH` applies only to this shell and its child processes. If your assistant cannot find the command, launch it from this terminal or add the checkout’s `bin` directory to the assistant’s PATH and restart it.
+`export PATH` applies only to this shell and its child processes. If your assistant cannot find the command, add `$HOME/.local/bin` to your shell profile or assistant PATH and restart it.
 
 ## What should I give my assistant?
 
 Provide source JSON, a title known to be in the catalogue, the failing step and sanitized page samples. For example: “I expect 80 chapters but only see the first 20. Here’s the HTML from the first two pages and the last page.” Never share cookies, account details or passwords. Start offline; passive browser JS wait pages resolve naturally in a standard browser, while interactive captchas and login walls stop by default unless you opt into `--interactive-browser --session-state` on a real desktop to persist a `0600` session.
 
-[Source writing and troubleshooting guide](skills/legado-cli/SKILL.md) · [Development: build, browser, tests and safety](docs/DEVELOPMENT.md)
+[Source writing and troubleshooting guide](skills/legado-cli/SKILL.md) · [Development: source build, browser, tests and safety](docs/DEVELOPMENT.md)
 
 Licensed under [GPL-3.0](LICENSE). Thanks to the maintainers of [Luoyacheng/legado](https://github.com/Luoyacheng/legado) and [Legado-E](https://github.com/Luoyacheng/legado-E).

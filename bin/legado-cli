@@ -1,9 +1,92 @@
 #!/bin/sh
 set -eu
-launcher=$(readlink -f -- "$0")
+
+resolve_path() {
+  target=$1
+  while [ -L "$target" ]; do
+    dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
+    link=$(readlink "$target")
+    case "$link" in
+      /*) target=$link ;;
+      *) target=$dir/$link ;;
+    esac
+  done
+  dir=$(CDPATH= cd -- "$(dirname -- "$target")" && pwd)
+  printf '%s/%s\n' "$dir" "$(basename -- "$target")"
+}
+
+java_major() {
+  "$1" -version 2>&1 | awk -F'"' '/version/ { split($2, v, "."); print v[1]; exit }'
+}
+
+find_java() {
+  for cand in "${LEGADO_JAVA:-}" "${LEGADO_JDK:+${LEGADO_JDK}/bin/java}" "${JAVA_HOME:+${JAVA_HOME}/bin/java}"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  if command -v java >/dev/null 2>&1; then
+    cand=$(command -v java)
+    if [ "$(java_major "$cand")" = "21" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
+  if [ -x /usr/libexec/java_home ]; then
+    jh=$(/usr/libexec/java_home -v 21 2>/dev/null || true)
+    if [ -n "$jh" ] && [ -x "$jh/bin/java" ]; then
+      printf '%s\n' "$jh/bin/java"
+      return 0
+    fi
+  fi
+  for dir in /usr/lib/jvm/* /Library/Java/JavaVirtualMachines/*/Contents/Home; do
+    if [ -x "$dir/bin/java" ] && [ "$(java_major "$dir/bin/java")" = "21" ]; then
+      printf '%s\n' "$dir/bin/java"
+      return 0
+    fi
+  done
+  if command -v java >/dev/null 2>&1; then
+    command -v java
+    return 0
+  fi
+  return 1
+}
+
+launcher=$(resolve_path "$0")
 home=$(dirname -- "$(dirname -- "$launcher")")
-lib=$home/build/install/legado-cli/lib
-. "$home/gradle/jdk.sh"
-if [ ! -f "$lib/legado-cli.jar" ]; then "$home/gradlew" -q installDist >&2; fi
-exec "$JAVA_HOME/bin/java" -Dlegado.home="$home" -Djava.security.manager=allow -Xmx512m \
+
+if [ -f "$home/lib/legado-cli.jar" ]; then
+  lib=$home/lib
+else
+  lib=$home/build/install/legado-cli/lib
+  if [ ! -f "$lib/legado-cli.jar" ]; then
+    if [ -x "$home/gradlew" ]; then
+      "$home/gradlew" -q installDist >&2
+    else
+      echo 'legado-cli.jar not found. Reinstall from a release archive or build with ./gradlew installDist.' >&2
+      exit 2
+    fi
+  fi
+fi
+
+JAVA_BIN=$(find_java || true)
+if [ -z "$JAVA_BIN" ] || [ ! -x "$JAVA_BIN" ]; then
+  echo 'legado-cli requires a Java 21 runtime (JRE 21). Install Temurin/OpenJDK 21 or set LEGADO_JAVA / JAVA_HOME.' >&2
+  exit 2
+fi
+
+MAJOR=$(java_major "$JAVA_BIN")
+case "$MAJOR" in
+  ''|*[!0-9]*)
+    echo 'legado-cli could not determine Java version. Install Java 21 (JRE 21) or set LEGADO_JAVA / JAVA_HOME.' >&2
+    exit 2
+    ;;
+esac
+if [ "$MAJOR" -lt 21 ] || [ "$MAJOR" -ge 24 ]; then
+  echo "legado-cli requires Java 21 (found Java $MAJOR). Install Temurin/OpenJDK 21 JRE or set LEGADO_JAVA / JAVA_HOME." >&2
+  exit 2
+fi
+
+exec "$JAVA_BIN" -Dlegado.home="$home" -Djava.security.manager=allow -Xmx512m \
   -javaagent:"$lib/legado-cli.jar" -cp "$lib/*" legado.MainKt "$@"

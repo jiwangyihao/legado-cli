@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.1)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout with submodules
+        uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Build and verify
+        run: ./gradlew --console=plain installDist origins test
+
+      - name: Package release archive
+        run: scripts/package-release.sh "${{ steps.tag.outputs.tag }}"
+
+      - name: Publish GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          NOTES=$(mktemp)
+          cat > "$NOTES" <<EOF
+          Prebuilt release for legado-cli ${TAG} (Java 21 JRE runtime; no git clone or Gradle needed).
+
+          ### One-line install (Linux / macOS)
+          \`\`\`sh
+          curl -fsSL https://github.com/jiwangyihao/legado-cli/releases/latest/download/install.sh | sh
+          \`\`\`
+
+          ### Complete Corresponding Source (GPL-3.0 §6(d))
+          GitHub's automatic source archives omit Git submodules. To obtain the complete corresponding source (including pinned upstream \`Luoyacheng/legado-E@8b87c5aba4df91c39a3a0939a68a1180b9f2ee1c\` and build scripts):
+          \`\`\`sh
+          git clone --branch ${TAG} --recurse-submodules https://github.com/jiwangyihao/legado-cli.git
+          \`\`\`
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$NOTES"
+            gh release upload "$TAG" --clobber "dist/legado-cli-${TAG}.tar.gz" "dist/SHA256SUMS.txt" install.sh
+          else
+            gh release create "$TAG" "dist/legado-cli-${TAG}.tar.gz" "dist/SHA256SUMS.txt" install.sh \
+              --title "legado-cli ${TAG}" --notes-file "$NOTES"
+          fi

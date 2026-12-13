@@ -199,17 +199,15 @@ legado-cli run "$SOURCE_FILE" --query "$KNOWN_TITLE" --skip-explore --live --no-
 
 ## 环境与退出码速查
 
-如果 `command -v legado-cli` 未找到命令，先确认用户允许下载依赖，再在**新建的工具目录**安装。Linux 需 Git、GNU `readlink` 和 JDK 21；可用 `LEGADO_JDK` 或 `JAVA_HOME` 指定 JDK。不要在无关仓库执行构建。
+如果 `command -v legado-cli` 未找到命令，先确认用户允许下载预构建发行包，再用一行命令安装（仅需 Java 21 运行时 / JRE 21，无需 `git clone`、子模块或 Gradle）。不要在无关仓库执行构建。
 
 ```sh
-tools=$(mktemp -d)
-git clone --recurse-submodules https://github.com/jiwangyihao/legado-cli.git "$tools/legado-cli" &&
-  (cd "$tools/legado-cli" && git submodule update --init && ./gradlew installDist) &&
-  export PATH="$tools/legado-cli/bin:$PATH"
+curl -fsSL https://github.com/jiwangyihao/legado-cli/releases/latest/download/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
 legado-cli --version
 ```
 
-以上是临时安装。长期配置见[中文安装指南](https://github.com/jiwangyihao/legado-cli/blob/main/README.md) / [English](https://github.com/jiwangyihao/legado-cli/blob/main/README.en.md)。WebView 自动发现系统已安装的 Chrome/Chromium/Edge（或 `LEGADO_CHROMIUM`），使用浏览器内置沙箱与独立 `0700` 临时配置目录（无需 Bubblewrap）；Linux 无头非交互加载按需使用 `Xvfb`，交互验证需真实桌面显示。会话是私有 `0600` 明文文件，使用后清理；只在另有授权时通过 `0600` `--cred-file` 或隔离的 `LEGADO_CLI_CRED_` 环境变量提供凭据，绝不写入书源、夹具、日志或提交。
+脚本会强制校验 `SHA256SUMS.txt` 后原子安装到 `~/.local/lib/legado-cli` 并软链 `~/.local/bin/legado-cli`（校验失败不破坏既有安装）；源码编译方式见[开发指南](https://github.com/jiwangyihao/legado-cli/blob/main/docs/DEVELOPMENT.md)。WebView 自动发现系统已安装的 Chrome/Chromium/Edge（或 `LEGADO_CHROMIUM`），使用浏览器内置沙箱与独立 `0700` 临时配置目录（无需 Bubblewrap）；Linux 无头非交互加载按需使用 `Xvfb`，交互验证需真实桌面显示。会话是私有 `0600` 明文文件，使用后清理；只在另有授权时通过 `0600` `--cred-file` 或隔离的 `LEGADO_CLI_CRED_` 环境变量提供凭据，绝不写入书源、夹具、日志或提交。
 
 | 退出码 | 含义 | 下一步 |
 |---|---|---|

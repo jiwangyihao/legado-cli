@@ -5,7 +5,7 @@ plugins {
 repositories { mavenCentral() }
 kotlin { jvmToolchain(21) }
 application { mainClass = 'legado.MainKt' }
-jar { manifest { attributes 'Premain-Class': 'legado.ProbeAgent', 'Implementation-Version': '0.1.0' } }
+jar { manifest { attributes 'Premain-Class': 'legado.ProbeAgent', 'Implementation-Version': '0.1.1' } }
 def app = 'upstream/legado/app/src/main/java'
 sourceSets.main {
     java {

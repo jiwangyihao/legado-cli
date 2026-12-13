@@ -4,35 +4,41 @@
 
 ## 构建与更新 / Build and update
 
-以下命令在 `legado-cli` 仓库根目录执行，不是在安装后的 Skill 目录。需要 Linux、Git、POSIX shell、GNU `readlink` 和 JDK 21。首次构建会下载 Gradle 与 Maven 依赖；已有缓存时可加 `--offline`。`LEGADO_JDK` 优先于 `JAVA_HOME`，两者都应指向 JDK 根目录。JDK 21 的 SecurityManager 弃用警告来自网络保护层，输出在 stderr；不能直接换成 JDK 25。
+普通用户请直接按 [README](../README.md) 使用预构建发行包与一行 `install.sh`（仅需 Java 21 运行时，无需 `git clone`、子模块或 Gradle）。以下命令仅用于**从源码构建、开发与发版**，在 `legado-cli` 仓库根目录执行，不是在安装后的 Skill 目录。
 
-Run these commands in the repository root, not an installed Skill directory. Use Linux, Git, a POSIX shell, GNU `readlink` and JDK 21. Set `LEGADO_JDK` or `JAVA_HOME` (in that order) to a JDK home. The first build fetches dependencies; use Gradle `--offline` once cached. JDK 21 SecurityManager warnings on stderr are expected. JDK 25 is not a drop-in replacement.
+End users should install the prebuilt release via `install.sh` in the [README](../README.en.md) (Java 21 runtime only — no `git clone`, submodules, or Gradle). Run the commands below only when building from source or developing in the repository root:
+
+- **运行期（预构建包）**：仅需 **Java 21 JRE**（不查 `javac`、不依赖 `gradle/jdk.sh` / `gradlew` / `.git` / `upstream/legado`）。`bin/legado-cli` 使用可移植 POSIX 软链解析（兼容 Linux 与 macOS），同包提供 `bin/legado-cli.cmd` 供 Windows 使用（当前自动化回归在 Linux 实测通过；macOS 与 Windows 启动器及原生权限模型待对应真机实测）。
+- **源码构建期**：需要 Git、POSIX shell 和 **JDK 21**（`LEGADO_JDK` 优先于 `JAVA_HOME`）。首次构建会下载 Gradle 与 Maven 依赖；已有缓存时可加 `--offline`。JDK 21 的 SecurityManager 弃用警告来自网络保护层，输出在 stderr；不能直接换成 JDK 24+。
+
+- **Runtime (prebuilt release)**: requires only a **Java 21 JRE** (no `javac`, `gradle/jdk.sh`, `gradlew`, `.git`, or `upstream/legado`). `bin/legado-cli` uses portable POSIX symlink resolution (Linux and macOS); `bin/legado-cli.cmd` is bundled for Windows (automated verification runs on Linux; native macOS/Windows runs remain pending on real hardware).
+- **Source build**: requires Git, a POSIX shell and **JDK 21** (`LEGADO_JDK` overrides `JAVA_HOME`). Use Gradle `--offline` once cached. JDK 21 SecurityManager warnings on stderr are expected; JDK 24+ is not a drop-in replacement.
 
 ```sh
+git clone --recurse-submodules https://github.com/jiwangyihao/legado-cli.git
+cd legado-cli
 git submodule update --init
 ./gradlew --console=plain installDist
 ./bin/legado-cli --version
 ./bin/legado-cli replay examples/probe.json --pretty
 ```
 
-`bin/legado-cli` 解析软链、装载规则观察探针并找到浏览器桥接器。更新源码后重跑 `installDist`。长期使用时，可在 PATH 已包含的目录创建软链；同名命令存在时先检查来源，不要覆盖。
-
-The launcher resolves symlinks, loads the rule probe and locates the browser bridge. Rebuild with `installDist` after changes. To keep it on PATH, choose a directory already on PATH or add one in your shell configuration. Inspect any existing command first. For example:
+### 预构建打包与 SHA-256 安装校验 / Prebuilt packaging & SHA-256 install
 
 ```sh
-mkdir -p "$HOME/.local/bin"
-ln -s "$PWD/bin/legado-cli" "$HOME/.local/bin/legado-cli"
-export PATH="$HOME/.local/bin:$PATH"
-type -a legado-cli
-readlink -f "$(command -v legado-cli)"
+scripts/package-release.sh v0.1.1
+# 产出 / Produces: dist/legado-cli-v0.1.1.tar.gz + dist/SHA256SUMS.txt (gitignored)
 ```
+
+`install.sh` 先在独立临时目录下载发行包与 `SHA256SUMS.txt` 并强制执行 SHA-256 校验；校验失败立即中止退出非零，绝不破坏既有安装。`.github/workflows/release.yml` 在推送 `v*` tag 时走单一通道自动构建、打包并幂等上传 Release 资产（`legado-cli-<tag>.tar.gz`、`SHA256SUMS.txt`、`install.sh`）。
+
+`install.sh` downloads and verifies `SHA256SUMS.txt` inside a temporary directory before atomically replacing `$LEGADO_INSTALL_DIR` and updating `$LEGADO_BIN_DIR/legado-cli`; a checksum mismatch aborts without touching any existing installation. `.github/workflows/release.yml` builds, packages, and idempotently publishes assets on `v*` tag pushes.
 
 ## 规则来源 / Rule engine
 
-[Gradle 配置](../build.gradle) 使用 Gradle 8.11.1、Kotlin 2.3.10，通过 `sourceSets` 直接编译 [Legado-E 固定提交](https://github.com/Luoyacheng/legado-E/tree/8b87c5aba4df91c39a3a0939a68a1180b9f2ee1c) 的 Rhino 适配、AnalyzeRule、AnalyzeUrl、WebBook、QueryTTF、CookieStore 等。平台层适配 Android 服务、存储与浏览器，字段追踪观察实际求值，不为调试重跑规则。`git submodule update --init` 复现父仓指针，不是升级到最新。不要在 `upstream/legado` 内构建或改源码。升级需明确选择版本，审查许可和差分后提交新 gitlink。
+[Gradle 配置](../build.gradle) 使用 Gradle 8.11.1、Kotlin 2.3.10，通过 `sourceSets` 直接编译 [Legado-E 固定提交](https://github.com/Luoyacheng/legado-E/tree/8b87c5aba4df91c39a3a0939a68a1180b9f2ee1c) 的 Rhino 适配、AnalyzeRule、AnalyzeUrl、WebBook、QueryTTF、CookieStore 等。平台层适配 Android 服务、存储与浏览器，字段追踪观察实际求值，不为调试重跑规则。发行包 `NOTICE.txt` 按 GPL-3.0 §6(d) 提供同版本完整对应源码获取方式（`git clone --branch <tag> --recurse-submodules`，因 GitHub 自动源码归档不含子模块）。不要在 `upstream/legado` 内构建或改源码。
 
-Gradle compiles selected sources directly from the pinned submodule. Platform adapters supply storage, browser and Android-facing interfaces. Field tracing observes actual evaluations without rerunning scripts. `git submodule update --init` restores the pinned commit, not the latest branch tip. Keep builds and edits outside `upstream/legado`. Review licensing and replay differences before committing a new gitlink.
-
+Gradle compiles selected sources directly from the pinned submodule. Platform adapters supply storage, browser and Android-facing interfaces. Field tracing observes actual evaluations without rerunning scripts. Release tarballs include `NOTICE.txt` with GPL-3.0 §6(d) corresponding source instructions (`git clone --branch <tag> --recurse-submodules`, as GitHub's automatic source archives omit submodules). Keep builds and edits outside `upstream/legado`.
 ## 浏览器 / Optional browser
 
 WebView 桥接器直接自动发现系统已安装的完整 Chrome / Chromium / Edge（按 `LEGADO_CHROMIUM` → Linux/macOS/Windows 常见浏览器路径 → Playwright 缓存顺序），不再强制依赖 Bubblewrap（`bwrap`）。浏览器每次启动使用独立的 `0700` 临时 `--user-data-dir`（退出自动销毁）并保持浏览器内置沙箱开启；绝不以 `root` 静默加 `--no-sandbox` 处理外部网页，若受限容器/内核无法启动浏览器沙箱，只对浏览器能力返回 `BROWSER_SANDBOX_REQUIRED`（退出 6），纯离线与 HTTP CLI 不受影响。
