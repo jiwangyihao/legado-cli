@@ -35,9 +35,9 @@ Gradle compiles selected sources directly from the pinned submodule. Platform ad
 
 ## 浏览器 / Optional browser
 
-安装完整 Chromium 发行包、Python 3、Bubblewrap、Xvfb、xauth、字体和浏览器运行库。`LEGADO_CHROMIUM` 指向发行目录中的 `chrome` 可执行文件。Linux 需支持非特权用户命名空间；以 root 启动桥接器还需要支持 `os.unshare` 的系统 Python 与私有挂载权限。浏览器本身以非 root 身份在隔离环境运行；不要通过关闭隔离来消除启动错误。
+WebView 桥接器直接自动发现系统已安装的完整 Chrome / Chromium / Edge（按 `LEGADO_CHROMIUM` → Linux/macOS/Windows 常见浏览器路径 → Playwright 缓存顺序），不再强制依赖 Bubblewrap（`bwrap`）。浏览器每次启动使用独立的 `0700` 临时 `--user-data-dir`（退出自动销毁）并保持浏览器内置沙箱开启；绝不以 `root` 静默加 `--no-sandbox` 处理外部网页，若受限容器/内核无法启动浏览器沙箱，只对浏览器能力返回 `BROWSER_SANDBOX_REQUIRED`（退出 6），纯离线与 HTTP CLI 不受影响。
 
-Install a full Chromium distribution, Python 3, Bubblewrap, Xvfb, xauth, fonts and browser dependencies. Set `LEGADO_CHROMIUM` to the absolute path of the `chrome` executable. Linux must support unprivileged user namespaces. Starting the bridge as root also needs system Python with `os.unshare` and private mount support. Keep the mandatory outer sandbox enabled.
+The WebView bridge auto-discovers an installed full Chrome, Chromium or Edge binary (`LEGADO_CHROMIUM` first, then standard Linux/macOS/Windows locations, then Playwright cache) with no mandatory Bubblewrap (`bwrap`) dependency. Each run creates a disposable `0700` `--user-data-dir` (deleted on exit) and keeps the browser's built-in sandbox enabled. It never silently disables the sandbox as `root`; if the host kernel blocks the browser sandbox, only browser loads fail closed with `BROWSER_SANDBOX_REQUIRED` (exit 6) while offline/HTTP CLI commands remain unaffected.
 
 ```sh
 printf '%s\n' '{"op":"health","mode":"offline"}' | webview-bridge/bin/legado-webview-bridge
@@ -45,10 +45,11 @@ printf '%s\n' '{"op":"health","mode":"offline"}' | webview-bridge/bin/legado-web
 
 预期 / Expect: `ok=true`, `diagnostics.headless=false`, `diagnostics.admittedRequests=0`.
 
-Xvfb 提供显示，Bubblewrap 隔离非 root 浏览器与宿主网络。桥接器通过管道接收浏览器事件，实际网络请求逐个向本机预算服务申请。离线浏览器只允许 `allowedOrigins` 中明确列出的回环地址；静态快照不是浏览器服务器。每次调用不共享页面缓存。桌面 Chromium 不等于 Android 真机；交互登录、播放和部分原生功能不支持。
+- **被动浏览器环境 JS 等待（`offline` 与 `--live` 一致）**：遇 `_cf_chl_opt`、`Just a moment...`、`no-js`、`somework` 等被动等待页时，非 `--no-cookies` 模式下允许标准非 headless 浏览器（Linux 非交互按需使用 `Xvfb`）自然加载等待通过并同步 Cookie；若等待窗口结束仍滞留，不执行 `webJs` 并回报 `CHALLENGE_REQUIRED`。
+- **显式人工交互验证（`--interactive-browser` + `--session-state`）**：默认关闭且与 `--no-cookies` 互斥。启用后遇交互式验证码/登录墙或书源调用 `java.startBrowserAwait(...)` 时，检查真实用户交互桌面（Linux 须存在真实 `$DISPLAY` 或 `$WAYLAND_DISPLAY` 套接字，内部私启 `Xvfb` 不算用户桌面），无桌面严格报 `NO_DESKTOP_DISPLAY`（退出 6）绝不静默回退；有桌面时打开可见浏览器窗口等待人工完成验证（零自动点击/解题），关闭窗口或超时返回失败且绝不覆写既有 `0600` `--session-state`；通过后原子保存 `0600` Cookie 与有效 UA 供后续独立 CLI 复用。离线自动化测试仅使用本地回环 Mock 与受控测试显示，不等同于真实桌面人工验收。
 
-Xvfb supplies a display. Bubblewrap isolates the non-root browser from host networking. Browser events travel over a pipe; the bridge obtains admission for each actual request. Offline browser traffic requires explicit loopback `allowedOrigins`. Response snapshots do not create a browser server. Page caches are not shared across calls. Desktop Chromium cannot establish Android device parity. Interactive authentication, media playback and some native features are unavailable.
-
+- **Passive JS wait (unified across `offline` and `--live`)**: passive environment pages (`_cf_chl_opt`, `Just a moment...`, `no-js`, `somework`) load naturally in a standard headed browser (using `Xvfb` on headless Linux for non-interactive runs) with every hop admitted against the shared budget; stuck pages abort with `CHALLENGE_REQUIRED` without running `webJs`.
+- **Explicit manual verification (`--interactive-browser` + `--session-state`)**: opt-in and mutually exclusive with `--no-cookies`. On interactive captchas/login walls or `java.startBrowserAwait(...)`, requires a real interactive desktop display (otherwise exits `6` with `NO_DESKTOP_DISPLAY`, never falling back to private `Xvfb`). Window close or timeout fails without modifying any existing `0600` session file; passing verification atomically persists `0600` cookies and effective UA for subsequent CLI runs. Headless loopback tests do not replace real desktop acceptance.
 ## 安全与诊断 / Safety and diagnostics
 
 - 只执行可信规则。ClassShutter 和网络检查不是恶意脚本沙箱。`--live` 须单独授权；`--allow-high-risk` 只解除高风险源入口限制，不能解除挑战、登录墙、请求预算或限速。不要自动点击、刷新或绕过验证。

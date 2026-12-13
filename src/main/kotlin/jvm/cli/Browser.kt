@@ -13,7 +13,7 @@ import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.*
 
-private class Admission(private val budget: Budget, private val js: Boolean) : AutoCloseable {
+private class Admission(private val budget: Budget, private val js: Boolean, private val interactive: Boolean = false, private val deferChallenge: Boolean = false) : AutoCloseable {
     private val token = UUID.randomUUID().toString() + UUID.randomUUID()
     private val server = HttpServer.create(InetSocketAddress("127.0.0.1",0),4)
     private val pool = Executors.newFixedThreadPool(4)
@@ -47,8 +47,12 @@ private class Admission(private val budget: Budget, private val js: Boolean) : A
                     lease.use {
                         val status = msg["status"].asInt
                         it.record["status"] = status
-                        if (msg.str("reason") == "RESTRICTED_RESPONSE") Guard.abort(Stop("RESTRICTED_RESPONSE",4))
-                        budget.screen(status,challenge = msg["challenge"].asBoolean && status !in restrictedStatuses)
+                        if (interactive) {
+                            if (status == 429) Guard.abort(Stop("RESTRICTED_RESPONSE",4))
+                        } else if (!deferChallenge || status == 429) {
+                            if (msg.str("reason") == "RESTRICTED_RESPONSE") Guard.abort(Stop("RESTRICTED_RESPONSE",4))
+                            budget.screen(status,challenge = msg["challenge"].asBoolean && status !in restrictedStatuses)
+                        }
                     }
                     row("ok" to true)
                 }
@@ -72,7 +76,28 @@ object Browser {
     private val budget get() = Transport.budget
     private val ua by lazy { call(row("op" to "getWebViewUA"),budget.timeout).str("effectiveUserAgent").ifBlank { unsupported("getWebViewUA") } }
     fun userAgent() = ua
-    private fun call(request: Row, timeout: Int): JsonObject {
+    private fun x11SocketExists(display: String): Boolean {
+        val trimmed = display.trim()
+        if (!trimmed.startsWith(":")) return false
+        val num = trimmed.drop(1).substringBefore('.')
+        return num.isNotEmpty() && num.all(Char::isDigit) && Files.exists(Path.of("/tmp/.X11-unix/X$num"))
+    }
+    fun hasDesktopDisplay(): Boolean {
+        val wayland = System.getenv("WAYLAND_DISPLAY")?.trim().orEmpty()
+        if (wayland.isNotEmpty()) {
+            val sock = if (wayland.startsWith("/")) Path.of(wayland) else {
+                val xdg = System.getenv("XDG_RUNTIME_DIR")?.trim().orEmpty()
+                if (xdg.isEmpty()) null else Path.of(xdg, wayland)
+            }
+            if (sock != null && Files.exists(sock)) return true
+        }
+        val display = System.getenv("DISPLAY")?.trim().orEmpty()
+        if (display.isNotEmpty() && x11SocketExists(display)) return true
+        val testDisplay = System.getenv("LEGADO_TEST_DESKTOP_DISPLAY")?.trim().orEmpty()
+        if (testDisplay.isNotEmpty() && x11SocketExists(testDisplay)) return true
+        return false
+    }
+    private fun invokeBridge(request: Row, timeout: Int): JsonObject {
         Guard.check()
         if (!Files.isExecutable(executable)) unsupported("webView")
         val process = ProcessBuilder(executable.toString()).apply {
@@ -85,14 +110,6 @@ object Browser {
             if (!process.waitFor(timeout.toLong()+6000,TimeUnit.MILLISECONDS)) Guard.abort(Stop("TIMEOUT",5))
             val reply = json.fromJson(String(read.get(2,TimeUnit.SECONDS)),JsonObject::class.java) ?: unsupported("webView")
             Guard.check()
-            if (reply["ok"]?.asBoolean != true) {
-                val status = reply.str("status")
-                when (status) {
-                    "CHALLENGE_REQUIRED","RESTRICTED_RESPONSE","BUDGET_EXCEEDED","OFFLINE_BLOCKED" -> Guard.abort(Stop(status,4))
-                    "TIMEOUT" -> Guard.abort(Stop(status,5))
-                    else -> Guard.abort(Stop("WEBVIEW_ERROR",5))
-                }
-            }
             return reply
         } finally {
             if (process.isAlive) {
@@ -104,26 +121,95 @@ object Browser {
             }
         }
     }
+    private fun failReply(reply: JsonObject): Nothing {
+        val status = reply.str("status")
+        when (status) {
+            "CHALLENGE_REQUIRED","RESTRICTED_RESPONSE","BUDGET_EXCEEDED","OFFLINE_BLOCKED" -> Guard.abort(Stop(status,4))
+            "TIMEOUT" -> Guard.abort(Stop(status,5))
+            "NO_DESKTOP_DISPLAY","BROWSER_SANDBOX_REQUIRED" -> Guard.abort(Stop(status,6))
+            else -> Guard.abort(Stop("WEBVIEW_ERROR",5))
+        }
+    }
+    private fun call(request: Row, timeout: Int): JsonObject {
+        val reply = invokeBridge(request, timeout)
+        if (reply["ok"]?.asBoolean != true) failReply(reply)
+        return reply
+    }
+    private fun prepareHeaders(url: String, headerMap: Map<String, String>?): MutableMap<String, String> {
+        val headers = headerMap.orEmpty().toMutableMap()
+        headers.remove("CookieJar")
+        headers.entries.removeIf { it.key.equals("User-Agent",true) && it.value == io.legado.app.help.config.AppConfig.userAgent }
+        if (url.toHttpUrlOrNull()?.origin() == Transport.origin) {
+            Session.userAgent?.let { ua -> if (headers.keys.none { it.equals("User-Agent", true) }) headers["User-Agent"] = ua }
+            headers.putAll(Session.headers)
+        }
+        headers.forEach(Secrets::header)
+        return headers
+    }
+    fun interactive(
+        url: String,
+        title: String = "",
+        html: String? = null,
+        script: String? = null,
+        headerMap: Map<String, String>? = null,
+        delayTime: Long = 0,
+        sourceRegex: String? = null,
+        overrideUrlRegex: String? = null
+    ): StrResponse {
+        if (budget.args.anonymous) Guard.abort(Stop("ANONYMOUS_WEBVIEW_BLOCKED",4))
+        if (!budget.args.interactiveBrowser) unsupported("interactiveVerification")
+        if (!hasDesktopDisplay()) Guard.abort(Stop("NO_DESKTOP_DISPLAY",6))
+        val targetUrl = url.takeIf { it.isNotBlank() } ?: "about:blank"
+        val timeout = if (budget.args.has("timeout-ms")) budget.timeout else maxOf(budget.timeout, 120_000)
+        val headers = prepareHeaders(targetUrl, headerMap)
+        val js = com.script.rhino.rhinoContextOrNull != null
+        val res = Admission(budget, js, interactive = true).use { admission ->
+            call(row("op" to "load","url" to targetUrl,"baseUrl" to targetUrl,"html" to html,"javaScript" to script,
+                "headers" to headers,"cookies" to Session.outgoing(targetUrl),"sourceRegex" to sourceRegex.orEmpty(),
+                "overrideUrlRegex" to overrideUrlRegex.orEmpty(),"delayTimeMs" to delayTime,"timeoutMs" to timeout,
+                "encoding" to "UTF-8","budget" to admission.config,"allowedOrigins" to budget.allowed,
+                "mode" to if (budget.args.live) "live" else "offline","interactive" to true,"title" to title),timeout)
+        }
+        val finalUrl = res.str("finalUrl").ifBlank { targetUrl }
+        res.getAsJsonArray("cookies")?.let { Session.sync(finalUrl,it.map { c -> c.asJsonObject }) }
+        Session.updateUserAgent(res.str("effectiveUserAgent"))
+        val diag = res.obj("diagnostics")
+        Hooks.current?.web?.add(row("headless" to diag.get("headless"),"interactive" to true,"admittedRequests" to diag.get("admittedRequests"),
+            "redirectHops" to diag.get("redirectHops"),"cookieCount" to res.getAsJsonArray("cookies")?.size()))
+        val body = when {
+            !sourceRegex.isNullOrEmpty() -> res.str("matchedSourceUrl")
+            !overrideUrlRegex.isNullOrEmpty() -> res.str("matchedOverrideUrl")
+            !script.isNullOrBlank() -> res.str("jsResult")
+            else -> res.str("body")
+        }
+        return StrResponse(finalUrl,body)
+    }
     fun load(view: BackstageWebView): StrResponse {
         if (budget.args.anonymous) Guard.abort(Stop("ANONYMOUS_WEBVIEW_BLOCKED",4))
         val url = view.url?.takeIf { it.isNotBlank() } ?: view.tag ?: "about:blank"
         val timeout = minOf(view.timeout,budget.timeout.toLong()).toInt()
-        val headers = view.headerMap.orEmpty().toMutableMap()
-        headers.remove("CookieJar")
-        headers.entries.removeIf { it.key.equals("User-Agent",true) && it.value == io.legado.app.help.config.AppConfig.userAgent }
-        if (url.toHttpUrlOrNull()?.origin() == Transport.origin) headers.putAll(Session.headers)
-        headers.forEach(Secrets::header)
+        val headers = prepareHeaders(url, view.headerMap)
         val script = if (view.isRule && view.result != null) "window.result=${json.toJson(view.result)};\n${view.javaScript}" else view.javaScript
         val js = com.script.rhino.rhinoContextOrNull != null
-        val res = Admission(budget,js).use { admission ->
-            call(row("op" to "load","url" to url,"baseUrl" to url,"html" to view.html,"javaScript" to script,
+        val defer = budget.args.interactiveBrowser
+        val res = Admission(budget,js,deferChallenge = defer).use { admission ->
+            invokeBridge(row("op" to "load","url" to url,"baseUrl" to url,"html" to view.html,"javaScript" to script,
                 "headers" to headers,"cookies" to Session.outgoing(url),"sourceRegex" to view.sourceRegex.orEmpty(),
                 "overrideUrlRegex" to view.overrideUrlRegex.orEmpty(),"delayTimeMs" to view.delayTime,"timeoutMs" to timeout,
                 "encoding" to "UTF-8","budget" to admission.config,"allowedOrigins" to budget.allowed,
                 "mode" to if (budget.args.live) "live" else "offline"),timeout)
         }
+        if (res["ok"]?.asBoolean != true) {
+            val status = res.str("status")
+            val httpStatus = res.get("httpStatus")?.takeIf { it.isJsonPrimitive }?.asInt
+            if (defer && (status == "CHALLENGE_REQUIRED" || status == "RESTRICTED_RESPONSE") && httpStatus != 429) {
+                return interactive(url, "Verification", view.html, script, view.headerMap, view.delayTime, view.sourceRegex, view.overrideUrlRegex)
+            }
+            failReply(res)
+        }
         val finalUrl = res.str("finalUrl").ifBlank { url }
         res.getAsJsonArray("cookies")?.let { Session.sync(finalUrl,it.map { c -> c.asJsonObject }) }
+        Session.updateUserAgent(res.str("effectiveUserAgent"))
         val diag = res.obj("diagnostics")
         Hooks.current?.web?.add(row("headless" to diag.get("headless"),"admittedRequests" to diag.get("admittedRequests"),
             "redirectHops" to diag.get("redirectHops"),"cookieCount" to res.getAsJsonArray("cookies")?.size()))

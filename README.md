@@ -46,7 +46,7 @@ legado-cli replay examples/probe.json --skip-explore --pretty
 
 ## 给 AI 哪些材料？
 
-提供书源 JSON、一本确认收录的书名、出错步骤和脱敏的页面样本。例如：「目录应有 80 章，实际只有第一页 20 章；这是前两页和末页的 HTML。」不要发送 Cookie、账号或密码。默认先离线测试；遇登录或人机验证就停。
+提供书源 JSON、一本确认收录的书名、出错步骤和脱敏的页面样本。例如：「目录应有 80 章，实际只有第一页 20 章；这是前两页和末页的 HTML。」不要发送 Cookie、账号或密码。默认先离线测试；被动浏览器环境 JS 等待可在标准浏览器中自然通过，遇图片验证码或登录墙默认即停，桌面环境可显式加 `--interactive-browser --session-state` 人工完成后以 `0600` 复用会话。
 
 [书源编写与排错指南](skills/legado-cli/SKILL.md) · [开发指南：构建、浏览器、测试与安全](docs/DEVELOPMENT.md)
 

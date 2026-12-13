@@ -1,3 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-exec /usr/bin/python3 -EsB "$(dirname "$0")/../src/bridge.py"
+dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if command -v python3 >/dev/null 2>&1; then
+  exec python3 -EsB "$dir/src/bridge.py"
+fi
+exec /usr/bin/python3 -EsB "$dir/src/bridge.py"

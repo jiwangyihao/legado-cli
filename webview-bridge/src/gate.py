@@ -1,3 +1,4 @@
+
 # SPDX-License-Identifier: GPL-3.0-only
 """Sole network path for paused CDP requests. No proxy, retries or auto-redirect."""
 import codecs
@@ -38,7 +39,7 @@ LOGIN_WALL = re.compile(
     r"""<input\b[^>]{0,512}\btype\s*=\s*["']?password\b|"""
     r'(?:请|請|必须|必須|需要|需)(?:先)?(?:登录|登入|登錄)|login required|(?:log in|sign in) to (?:continue|read|view)', re.I)
 RESTRICTED = {'CHALLENGE_REQUIRED', 'RESTRICTED_RESPONSE'}
-DENIALS = RESTRICTED | {'OFFLINE_BLOCKED', 'BUDGET_EXCEEDED', 'TIMEOUT', 'ERROR'}
+DENIALS = RESTRICTED | {'OFFLINE_BLOCKED', 'BUDGET_EXCEEDED', 'TIMEOUT', 'ERROR', 'NO_DESKTOP_DISPLAY', 'BROWSER_SANDBOX_REQUIRED'}
 MAX_BYTES = 16 * 1024 * 1024
 HOP_HEADERS = {'connection', 'keep-alive', 'proxy-authorization', 'proxy-authenticate',
                'transfer-encoding', 'upgrade', 'trailer', 'te', 'content-length'}
@@ -48,8 +49,22 @@ def detect_passive(text):
     return [key for key, pattern in PASSIVE_PATTERNS if pattern.search(text)]
 
 
+def detect_interactive(text):
+    return [key for key, pattern in INTERACTIVE_PATTERNS if pattern.search(text)]
+
+
+def is_challenged(text, status=None, url=''):
+    if status in (401, 403, 407, 429):
+        return True
+    if url and LOGIN_LOCATION.search(url):
+        return True
+    if detect_interactive(text) or detect_passive(text) or LOGIN_WALL.search(text):
+        return True
+    return False
+
+
 def detect(text, status=None, allow_passive=False):
-    interactive = [key for key, pattern in INTERACTIVE_PATTERNS if pattern.search(text)]
+    interactive = detect_interactive(text)
     if interactive:
         signals = interactive + [key for key in detect_passive(text) if key not in interactive]
         raise Stop('CHALLENGE_REQUIRED', *signals, http_status=status)
@@ -75,17 +90,18 @@ def _connection(url, timeout):
     return cls(host, port, timeout=timeout), (u.path or '/') + ('?' + u.query if u.query else '')
 
 
-def _response(response, encoding):
+def _response(response, encoding, interactive=False):
     code = response.status
-    if code in (401, 403, 407, 429):
+    if code == 429 or (not interactive and code in (401, 403, 407)):
         raise Stop('RESTRICTED_RESPONSE', f'HTTP_{code}', http_status=code)
-    if response.getheader('cf-mitigated', '').lower() == 'challenge':
-        raise Stop('CHALLENGE_REQUIRED', 'cf-mitigated', http_status=code)
-    detect(response.getheader('Location', ''), code, allow_passive=True)
-    if 300 <= code < 400 and LOGIN_LOCATION.search(response.getheader('Location', '')):
-        raise Stop('RESTRICTED_RESPONSE', 'login_redirect', http_status=code)
+    if not interactive:
+        if response.getheader('cf-mitigated', '').lower() == 'challenge':
+            raise Stop('CHALLENGE_REQUIRED', 'cf-mitigated', http_status=code)
+        detect(response.getheader('Location', ''), code, allow_passive=True)
+        if 300 <= code < 400 and LOGIN_LOCATION.search(response.getheader('Location', '')):
+            raise Stop('RESTRICTED_RESPONSE', 'login_redirect', http_status=code)
     content_type = response.headers.get_content_type()
-    textual = content_type.startswith('text/') or any(s in content_type for s in ('html', 'json', 'xml', 'javascript'))
+    textual = (not interactive) and (content_type.startswith('text/') or any(s in content_type for s in ('html', 'json', 'xml', 'javascript')))
     if textual:
         decode = codecs.getincrementaldecoder(response.headers.get_content_charset() or encoding)('replace')
     compression = response.getheader('Content-Encoding', 'identity').lower()
@@ -114,6 +130,7 @@ def _response(response, encoding):
 class Gate:
     def __init__(self, request, diagnostics):
         self.stats = diagnostics
+        self.interactive = bool(request.get('interactive'))
         self.offline = request.get('mode', 'offline') == 'offline'
         self.allowed = {origin(url) for url in request.get('allowedOrigins', [])}
         budget = request.get('budget') or {}
@@ -135,7 +152,8 @@ class Gate:
             raise Stop('OFFLINE_BLOCKED')
         if self.callback and endpoint == origin(self.callback):
             raise Stop('OFFLINE_BLOCKED')
-        detect(url, allow_passive=True)
+        if not self.interactive:
+            detect(url, allow_passive=True)
 
     def _post(self, payload, timeout):
         conn, path = _connection(self.callback, timeout)
@@ -186,7 +204,7 @@ class Gate:
             conn.request(method, path, data, headers)
             with conn.getresponse() as response:
                 status = response.status
-                return _response(response, self.encoding)
+                return _response(response, self.encoding, interactive=self.interactive)
         except Stop as stop:
             if stop.status in RESTRICTED:
                 reason = stop.status

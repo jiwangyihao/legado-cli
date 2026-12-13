@@ -191,6 +191,7 @@ fun main(args: Array<String>) {
             Replay: --only-field GROUP.FIELD | --break-at STAGE.FIELD|stepN
             Limits: --min-interval-ms 1500 (min 500) --max-requests 10 --max-redirects 5 --timeout-ms 15000
             Privacy: --no-cookies (no credentials, session or WebView loads) | --session-state FILE --cred-file FILE
+            Interactive: --interactive-browser (opt-in visible desktop browser for manual verification; needs real desktop display)
             Output: --json (default) | --pretty. Stop on challenges, login walls or rate limits.
         """.trimIndent())
     }

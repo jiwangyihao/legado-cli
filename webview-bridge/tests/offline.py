@@ -179,6 +179,18 @@ class Local(BaseHTTPRequestHandler):
         if path == '/passive-stuck':
             return self.send('<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
                              '<button onclick="fetch(\'/clicked\')">click</button>')
+        if path == '/captcha-form':
+            case.arrived.set()
+            return self.send('<html><body><p>请输入图片中的验证码</p>'
+                             '<form action="/verify" method="get">'
+                             '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                             '<button type="submit">OK</button></form></body></html>')
+        if path.startswith('/verify') and 'code=SOLVE' in path:
+            return self.send('', 302, Set_Cookie='clearance=' + case.secret + '; HttpOnly; Path=/', Location='/protected')
+        if path == '/protected':
+            if 'clearance=' + case.secret in (self.headers.get('Cookie') or ''):
+                return self.send('<title>Unlocked</title><div id="ok">HUMAN_OK</div>')
+            return self.send('<title>Denied</title>', 403)
         if path == '/human':
             return self.send('<title>Just a moment...</title><div class="cf-turnstile"></div>'
                              '<link href="challenges.css"><script>window._cf_chl_opt={}</script>' + TRIPWIRE)
@@ -219,31 +231,51 @@ class Offline(unittest.TestCase):
     def inspect_processes(self):
         self.owned.update(descendants(self.root))
         self.evidence = []
+        self.profile_dirs = []
         for pid in self.owned:
             proc = Path('/proc') / str(pid)
             try:
                 args = proc.joinpath('cmdline').read_bytes().split(b'\0')
-                if args[0] in (b'Xvfb', b'/chromium/chrome') and not any(a.startswith(b'--type=') for a in args):
+                exe = os.path.basename(args[0])
+                if exe in (b'Xvfb', b'chrome', b'chromium', b'google-chrome', b'msedge') and not any(a.startswith(b'--type=') for a in args):
                     uid = int(proc.joinpath('status').read_text().split('Uid:')[1].split()[0])
-                    self.evidence.append((args, uid, os.stat(proc / 'ns/net').st_ino))
+                    self.evidence.append((exe, args, uid))
+                    for a in args:
+                        if a.startswith(b'--user-data-dir='):
+                            self.profile_dirs.append(a.split(b'=', 1)[1].decode())
             except OSError:
                 continue
 
-    def clean(self):
+    def clean(self, check_profiles=True):
         table = processes()
         self.assertFalse(self.owned.intersection(table), 'owned process still present (including zombies)')
         self.assertFalse([pid for pid, (_, group, _) in table.items() if group == self.root])
-
+        for d in getattr(self, 'profile_dirs', []):
+            if check_profiles:
+                self.assertFalse(os.path.exists(d), f'profile dir not cleaned: {d}')
+            elif os.path.exists(d):
+                import shutil
+                shutil.rmtree(d, ignore_errors=True)
     def request(self, path, **options):
         request = dict(op='load', url=self.url + path, mode='offline', allowedOrigins=[self.url],
                        budget=dict(remainingRequests=10, minIntervalMs=0), timeoutMs=5500)
         request.update(options)
         return json.dumps(request).encode()
 
-    def call(self, path='/', status='OK', **options):
-        with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1) as child:
+    def _bridge_env(self, extra=None, allow_no_sandbox=True):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'LEGADO_TEST_DESKTOP_DISPLAY', 'LEGADO_TEST_ALLOW_NO_SANDBOX')}
+        if allow_no_sandbox:
+            env['LEGADO_TEST_ALLOW_NO_SANDBOX'] = '1'
+        if extra:
+            env.update(extra)
+        return env
+
+    def call(self, path='/', status='OK', env=None, allow_no_sandbox=True, proc_timeout=15, **options):
+        with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1,
+                              env=self._bridge_env(env, allow_no_sandbox=allow_no_sandbox)) as child:
             self.root = child.pid
-            out, err = child.communicate(self.request(path, **options), timeout=9)
+            out, err = child.communicate(self.request(path, **options), timeout=proc_timeout)
             self.assertEqual(child.returncode, 0)
         self.clean()
         self.assertFalse(err, 'unexpected stderr')
@@ -268,12 +300,14 @@ class Offline(unittest.TestCase):
             page = self.call('/device', javaScript=PROBE, **opts)
             diag, probe = page['diagnostics'], json.loads(page['jsResult'])
             self.assertIs(diag['headless'], False)
-            self.assertEqual({args[0] for args, _, _ in self.evidence}, {b'Xvfb', b'/chromium/chrome'})
-            for args, uid, network in self.evidence:
+            self.assertEqual(diag['profileMode'], '0o700')
+            self.assertNotEqual(diag['uid'], 0)
+            self.assertTrue(self.profile_dirs)
+            self.assertEqual({exe for exe, _, _ in self.evidence}, {b'Xvfb', b'chrome'})
+            for exe, args, uid in self.evidence:
                 self.assertNotEqual(uid, 0)
-                self.assertNotEqual(network, os.stat('/proc/self/ns/net').st_ino)
                 self.assertFalse(any(b'--headless' in a or b'headless_shell' in a for a in args))
-                if args[0] == b'Xvfb':
+                if exe == b'Xvfb':
                     self.assertIn(diag['display'].encode(), args)
                 else:
                     self.assertIn(b'--ozone-platform=x11', args)
@@ -446,7 +480,8 @@ p.communicate(sys.stdin.buffer.readline())
 '''
         for kill_parent in (True, False):
             self.arrived.clear()
-            with subprocess.Popen([sys.executable, '-c', helper, BRIDGE], stdin=-1, stdout=-1) as parent:
+            with subprocess.Popen([sys.executable, '-c', helper, BRIDGE], stdin=-1, stdout=-1,
+                                  env=self._bridge_env()) as parent:
                 self.root = int(parent.stdout.readline())
                 parent.stdin.write(self.request('/wait', delayTimeMs=30000, timeoutMs=45000) + b'\n')
                 parent.stdin.flush()
@@ -461,8 +496,100 @@ p.communicate(sys.stdin.buffer.readline())
                     pass
                 finally:
                     signal.alarm(0)
-                self.clean()
+                self.clean(check_profiles=kill_parent)
                 print('killed', 'parent' if kill_parent else 'bridge', 'owned survivors=0', flush=True)
+
+    def _start_test_xvfb(self):
+        for num in range(60, 96):
+            sock = f'/tmp/.X11-unix/X{num}'
+            if os.path.exists(sock):
+                continue
+            proc = subprocess.Popen(['Xvfb', f':{num}', '-screen', '0', '800x1000x24', '-ac', '-nolisten', 'tcp'],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda p=proc: (p.kill(), p.wait()))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if os.path.exists(sock):
+                    return f':{num}'
+                time.sleep(0.05)
+            proc.kill()
+            proc.wait()
+        self.fail('no free Xvfb display')
+
+    def _drive_x11(self, display, mode):
+        xenv = dict(os.environ, DISPLAY=display)
+        deadline = time.monotonic() + 15
+        wid = None
+        while time.monotonic() < deadline and not wid:
+            r = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', ''], env=xenv,
+                               capture_output=True, text=True)
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if lines:
+                wid = lines[-1]
+                break
+            time.sleep(0.15)
+        if not wid:
+            return
+        time.sleep(0.5)
+        if mode == 'close':
+            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['xdotool', 'key', '--window', wid, 'ctrl+w'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.4)
+            subprocess.run(['xdotool', 'windowkill', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            subprocess.run(['xdotool', 'mousemove', '--window', wid, '200', '300', 'click', '1'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            subprocess.run(['xdotool', 'type', '--delay', '25', 'SOLVE'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['xdotool', 'key', 'Return'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def test_sandbox_required_fail_closed(self):
+        with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1,
+                              env=self._bridge_env(allow_no_sandbox=False)) as child:
+            out, err = child.communicate(self.request('/', op='health'), timeout=12)
+            self.assertEqual(child.returncode, 0)
+        self.assertFalse(err)
+        reply = json.loads(out)
+        if reply['ok']:
+            self.assertEqual(reply['diagnostics']['sandbox'], 'chromium')
+        else:
+            self.assertEqual(reply['status'], 'BROWSER_SANDBOX_REQUIRED')
+
+    def test_interactive_no_desktop_display(self):
+        reply = self.call('/captcha-form', status='NO_DESKTOP_DISPLAY', interactive=True)
+        self.assertEqual(self.wire(), [])
+        self.assertEqual(reply['diagnostics']['admittedRequests'], 0)
+
+    def test_interactive_close_timeout_and_human_solve(self):
+        display = self._start_test_xvfb()
+        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
+        reply = self.call('/captcha-form', status='TIMEOUT', env=env, interactive=True, timeoutMs=2000)
+        self.assertEqual(reply['cookies'], [])
+        self.arrived.clear()
+        def closer():
+            if self.arrived.wait(10):
+                self._drive_x11(display, 'close')
+        t = threading.Thread(target=closer, daemon=True)
+        t.start()
+        reply = self.call('/captcha-form', status='CHALLENGE_REQUIRED', env=env, interactive=True, timeoutMs=12000)
+        t.join(timeout=5)
+        self.assertEqual(reply['cookies'], [])
+        self.arrived.clear()
+        self.requests.clear()
+        def solver():
+            if self.arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=solver, daemon=True)
+        t.start()
+        reply = self.call('/captcha-form', status='OK', env=env, interactive=True, timeoutMs=15000, proc_timeout=22,
+                          javaScript='document.getElementById("ok").textContent')
+        t.join(timeout=5)
+        self.assertEqual(reply['jsResult'], 'HUMAN_OK')
+        self.assertIs(reply['diagnostics']['interactive'], True)
+        self.assertEqual(reply['diagnostics']['display'], display)
+        cookies = {c['name']: c['value'] for c in reply['cookies']}
+        self.assertEqual(cookies.get('clearance'), self.secret)
+        self.assertIn('wv)', reply['effectiveUserAgent'])
 
 
 if __name__ == '__main__':

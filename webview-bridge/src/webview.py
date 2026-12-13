@@ -6,7 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, origin)
+from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, is_challenged, origin)
 
 
 OUTER_HTML = 'document.documentElement ? document.documentElement.outerHTML : ""'
@@ -111,6 +111,8 @@ class WebView:
         self.cdp = cdp
         self.result = response
         self.stats = response['diagnostics']
+        self.interactive = bool(req.get('interactive'))
+        self.clear_since = None
         self.gate = Gate(req, self.stats)
         self.html = req.get('html')
         self.url = ((req.get('baseUrl') or req.get('url') or 'http://127.0.0.1/')
@@ -174,7 +176,8 @@ class WebView:
         if main:
             self.first = False
         if first and self.html:
-            detect(self.html, allow_passive=True)
+            if not self.interactive:
+                detect(self.html, allow_passive=True)
             data = self.html.encode(self.gate.encoding)
             reply = dict(responseCode=200, responseHeaders=[dict(name='Content-Type',
                          value='text/html; charset=' + self.gate.encoding)], body=base64.b64encode(data).decode())
@@ -186,7 +189,7 @@ class WebView:
             if not first and self.source and self.source.fullmatch(url):
                 self.result['matchedSourceUrl'] = url
                 return True
-            if kind == 'Image' or (kind == 'Other' and urlsplit(url).path == '/favicon.ico'):
+            if (not self.interactive and kind == 'Image') or (kind == 'Other' and urlsplit(url).path == '/favicon.ico'):
                 self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='BlockedByClient')
                 return False
             headers = self.outgoing(req, first)
@@ -199,25 +202,43 @@ class WebView:
 
     def document(self, allow_passive=False):
         value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result'].get('value') or ''
-        detect(value, allow_passive=allow_passive)
+        if not self.interactive:
+            detect(value, allow_passive=allow_passive)
         return value
 
     def evaluate(self):
         self.due = None
         body = self.document(allow_passive=True)
-        passive = detect_passive(body)
-        if passive:
-            self.passive_signals = passive
-            now = time.monotonic()
-            hard = self.deadline - 0.35
-            if self.passive_deadline is None:
-                self.passive_deadline = min(now + self.passive_window, hard)
-            if now < self.passive_deadline:
-                self.due = min(now + 0.2, self.passive_deadline)
+        if self.interactive:
+            url = self.result.get('finalUrl') or self.url
+            status = self.result.get('httpStatus')
+            if not body.strip() or is_challenged(body, status, url):
+                self.clear_since = None
+                self.due = time.monotonic() + 0.25
                 return False
-            raise Stop('CHALLENGE_REQUIRED', *passive)
-        self.passive_deadline = None
-        self.passive_signals = []
+            now = time.monotonic()
+            stable = max(0.35, min(self.delay, 1.5))
+            if self.clear_since is None:
+                self.clear_since = now
+                self.due = now + stable
+                return False
+            if now < self.clear_since + stable:
+                self.due = self.clear_since + stable
+                return False
+        else:
+            passive = detect_passive(body)
+            if passive:
+                self.passive_signals = passive
+                now = time.monotonic()
+                hard = self.deadline - 0.35
+                if self.passive_deadline is None:
+                    self.passive_deadline = min(now + self.passive_window, hard)
+                if now < self.passive_deadline:
+                    self.due = min(now + 0.2, self.passive_deadline)
+                    return False
+                raise Stop('CHALLENGE_REQUIRED', *passive)
+            self.passive_deadline = None
+            self.passive_signals = []
         if not self.js or self.js == 'document.documentElement.outerHTML':
             self.result.update(body=body, jsResult=body if self.js else None)
             return not self.sniff
@@ -267,29 +288,40 @@ class WebView:
             self.result['finalUrl'] = p['frame']['url']
         elif method == 'Page.frameStartedLoading' and p['frameId'] == self.frame:
             self.due = self.evaluation = None
+            self.clear_since = None
         elif method == 'Page.lifecycleEvent' and p['name'] == 'load' and p['loaderId'] == self.loader:
-            body = self.document(allow_passive=True)
-            passive = detect_passive(body)
-            if passive:
-                self.passive_signals = passive
-                now = time.monotonic()
-                hard = self.deadline - 0.35
-                if self.passive_deadline is None:
-                    self.passive_deadline = min(now + self.passive_window, hard)
-                if now >= self.passive_deadline:
-                    raise Stop('CHALLENGE_REQUIRED', *passive)
-                self.due = min(now + 0.2, self.passive_deadline)
+            if self.interactive:
+                self.clear_since = None
+                self.due = time.monotonic() + 0.2
             else:
-                self.passive_deadline = None
-                self.passive_signals = []
-                self.due = time.monotonic() + self.delay
+                body = self.document(allow_passive=True)
+                passive = detect_passive(body)
+                if passive:
+                    self.passive_signals = passive
+                    now = time.monotonic()
+                    hard = self.deadline - 0.35
+                    if self.passive_deadline is None:
+                        self.passive_deadline = min(now + self.passive_window, hard)
+                    if now >= self.passive_deadline:
+                        raise Stop('CHALLENGE_REQUIRED', *passive)
+                    self.due = min(now + 0.2, self.passive_deadline)
+                else:
+                    self.passive_deadline = None
+                    self.passive_signals = []
+                    self.due = time.monotonic() + self.delay
         elif method == 'Runtime.bindingCalled' and p['name'] == 'reportChallenge' and p['payload'] in INTERACTIVE_CHALLENGE_SIGNALS:
-            raise Stop('CHALLENGE_REQUIRED', p['payload'])
+            if not self.interactive:
+                raise Stop('CHALLENGE_REQUIRED', p['payload'])
         elif method == 'Page.javascriptDialogOpening':
-            detect(p['message'])
-            self.cdp.call('Page.handleJavaScriptDialog', accept=False)
+            if not self.interactive:
+                detect(p['message'])
+                self.cdp.call('Page.handleJavaScriptDialog', accept=False)
         elif method == 'Network.webSocketCreated':
             raise Stop('OFFLINE_BLOCKED')
+        elif method == 'Inspector.detached' or (method == 'Target.targetDestroyed' and p.get('targetId') == self.cdp.target_id):
+            if self.interactive:
+                raise Stop('CHALLENGE_REQUIRED', 'window_closed')
+            raise Stop('ERROR')
         elif method == 'Inspector.targetCrashed':
             raise Stop('ERROR')
         return False
@@ -302,8 +334,11 @@ class WebView:
         cdp.call('Network.setBypassServiceWorker', bypass=True)
         cdp.call('Network.setCacheDisabled', cacheDisabled=True)
         cdp.call('Runtime.enable')
-        cdp.call('Runtime.addBinding', name='reportChallenge', executionContextName='challenge-monitor')
-        cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
+        if self.interactive:
+            cdp.call('Target.setDiscoverTargets', discover=True)
+        else:
+            cdp.call('Runtime.addBinding', name='reportChallenge', executionContextName='challenge-monitor')
+            cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
         cdp.call('Page.setLifecycleEventsEnabled', enabled=True)
         self.frame = cdp.call('Page.getFrameTree')['frameTree']['frame']['id']
         cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])

@@ -33,10 +33,11 @@ class Options(args: Array<String>) {
     val static get() = command in setOf("validate", "inspect")
     val live get() = has("live")
     val anonymous get() = has("no-cookies")
+    val interactiveBrowser get() = has("interactive-browser")
     val mode get() = if (static) "offline" else if (live) "live" else "replay"
     val selectors = listOf("source-index", "source-name", "source-url")
     init {
-        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore")
+        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser")
         val params = selectors + listOf("query","book-url","toc-url","chapter-url","explore-url","explore-index",
             "fixture","timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at")
         var i = 1
@@ -51,9 +52,9 @@ class Options(args: Array<String>) {
         requireArg(command != "unknown" && paths.isNotEmpty() && (command == "validate" || paths.size == 1))
         requireArg(selectors.count(::has) <= 1 && !(has("explore-url") && has("explore-index")))
         requireArg(!live || !(has("only-field") || has("break-at") || has("fixture")))
-        if (anonymous) requireArg(!static && !has("session-state") && !has("cred-file"), "ANONYMOUS_CONFLICT")
+        if (anonymous) requireArg(!static && !has("session-state") && !has("cred-file") && !interactiveBrowser, "ANONYMOUS_CONFLICT")
         if (has("skip-explore")) requireArg(command in setOf("run","replay") && !has("explore-index") && !has("explore-url"))
-        if (static) requireArg(!live && !has("session-state") && !has("cred-file") && !has("fixture"))
+        if (static) requireArg(!live && !has("session-state") && !has("cred-file") && !has("fixture") && !interactiveBrowser)
         if (command == "replay") requireArg(!live && !has("fixture"))
         if (!static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
         if (command in setOf("run","search")) requireArg(has("query"))

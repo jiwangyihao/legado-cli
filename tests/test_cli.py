@@ -172,6 +172,9 @@ class Cli(Local):
         for arg in ('--session-state','--cred-file'):
             result = self.search('--no-cookies',arg,self.root/'absent',code=2)
             self.assertEqual(result['diagnostics'][0]['code'],'ANONYMOUS_CONFLICT')
+        result = self.search('--no-cookies','--interactive-browser',code=2)
+        self.assertEqual(result['diagnostics'][0]['code'],'ANONYMOUS_CONFLICT')
+        self.invoke('validate',self.file,'--interactive-browser',code=2)
         self.source['searchUrl'] = '/start,{"webView":true}'
         result = self.search('--no-cookies',code=4)
         self.assertEqual(result['diagnostics'][0]['code'],'ANONYMOUS_WEBVIEW_BLOCKED')

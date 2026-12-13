@@ -119,10 +119,14 @@ class Budget(val args: Options) {
     private val locks = SiteLocks(interval,timeout)
     private fun inc(key: String) { counts[key] = (counts[key] as Int) + 1 }
     private fun reject(code: String): Nothing = Guard.abort(Stop(code,4))
+    fun checkRestricted(status: Int, text: String = "", challenge: Boolean = false, allowPassive: Boolean = !args.anonymous): String? {
+        if (challenge || interactiveChallengePattern.containsMatchIn(text)) return "CHALLENGE_REQUIRED"
+        if (status in restrictedStatuses || restrictedPattern.containsMatchIn(text)) return "RESTRICTED_RESPONSE"
+        if (!allowPassive && passiveWaitPattern.containsMatchIn(text)) return "CHALLENGE_REQUIRED"
+        return null
+    }
     fun screen(status: Int, text: String = "", challenge: Boolean = false, allowPassive: Boolean = !args.anonymous) {
-        if (challenge || interactiveChallengePattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
-        if (status in restrictedStatuses || restrictedPattern.containsMatchIn(text)) reject("RESTRICTED_RESPONSE")
-        if (!allowPassive && passiveWaitPattern.containsMatchIn(text)) reject("CHALLENGE_REQUIRED")
+        checkRestricted(status, text, challenge, allowPassive)?.let { reject(it) }
     }
     fun admit(raw: String, method: String, js: Boolean, redirect: Boolean, browser: Boolean = false): Lease {
         Guard.check()

@@ -21,6 +21,7 @@ object Session {
     private lateinit var key: String
     private val cookies = linkedMapOf<String,JsonObject>()
     private val domains = linkedSetOf<String>()
+    var userAgent: String? = null
     var book = Book()
     var chapter = BookChapter()
     fun open(args: Options, source: BookSource) {
@@ -56,6 +57,7 @@ object Session {
                 if (k.startsWith("loginHeader_")) json.fromJson(cache.value,JsonObject::class.java).entrySet().forEach { (name,h) -> Secrets.header(name,h.asString) }
             }
         }
+        userAgent = state.str("userAgent").takeIf { it.isNotBlank() }
         state.obj("cookies").entrySet().forEach { (_,value) -> remember(value.asJsonObject) }
         state.obj("jar").entrySet().forEach { (domain,v) ->
             domains += domain
@@ -150,6 +152,10 @@ object Session {
         CacheManager.deleteMemory("${domain}_session_cookie")
         CookieStore.setCookie(raw,CookieStore.mapToCookie(jar))
     }
+    fun updateUserAgent(ua: String?) {
+        if (!ua.isNullOrBlank()) userAgent = ua
+    }
+    fun hasCookies(): Boolean = cookies.isNotEmpty() || domains.any { CookieStore.getCookie(it).isNotBlank() }
     fun save() {
         val p = path ?: return
         val jar = domains.associateWith { CookieStore.getCookie(it) }
@@ -160,7 +166,7 @@ object Session {
         val chapterState = chapterData(chapter).apply {
             put("variable",json.toJson(chapter.variableMap)); put("url",chapter.url); put("baseUrl",chapter.baseUrl)
         }
-        val state = row("jar" to jar,"cookies" to cookies,"cache" to cache,"book" to bookState,"chapter" to chapterState)
+        val state = row("jar" to jar,"cookies" to cookies,"userAgent" to userAgent,"cache" to cache,"book" to bookState,"chapter" to chapterState)
         store.add(key,withoutCredentials(json.toJsonTree(state)))
         val tmp = Files.createTempFile(p.parent,".legado-",".tmp",PosixFilePermissions.asFileAttribute(privateMode))
         try {

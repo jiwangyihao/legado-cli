@@ -46,7 +46,7 @@ Look for `legado-cli 0.1.0`, `"ok": true`, the book `River`, the first chapter `
 
 ## What should I give my assistant?
 
-Provide source JSON, a title known to be in the catalogue, the failing step and sanitized page samples. For example: “I expect 80 chapters but only see the first 20. Here’s the HTML from the first two pages and the last page.” Never share cookies, account details or passwords. Start offline and stop at login or human verification.
+Provide source JSON, a title known to be in the catalogue, the failing step and sanitized page samples. For example: “I expect 80 chapters but only see the first 20. Here’s the HTML from the first two pages and the last page.” Never share cookies, account details or passwords. Start offline; passive browser JS wait pages resolve naturally in a standard browser, while interactive captchas and login walls stop by default unless you opt into `--interactive-browser --session-state` on a real desktop to persist a `0600` session.
 
 [Source writing and troubleshooting guide](skills/legado-cli/SKILL.md) · [Development: build, browser, tests and safety](docs/DEVELOPMENT.md)
 

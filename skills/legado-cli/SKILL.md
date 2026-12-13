@@ -148,16 +148,17 @@ legado-cli replay "$fixture" --skip-explore --pretty
 - 上游先处理各页并以换行拼接，配置了 `replaceRegex` 时会逐行去首尾空白，再对**整章执行一次**替换。优先用唯一广告边界；多行匹配用 `[\s\S]*?` 而不是普通 `.`。写入 JSON 时再转义一层：`"replaceRegex":"##【推广开始】[\\s\\S]*?【推广结束】##"`。不要从模糊关键词一路删到章尾。
 - 检查是否无条件 `pop()`、`slice(0,-1)` 或误删全部短行、星号和空行。只删除已证实的尾部广告；用无末尾换行、两页相接、分隔符单独成行、无广告四种样本复测。两页都非空仍要检查上一页末句与下一页首句是否粘连。
 
-### 5. Cloudflare、`no-js`、403 或人工验证：先分清 App 和 CLI
+### 5. Cloudflare、`no-js`、403 或人工验证：先分清被动等待与人工交互
 
-**症状**：响应只有等待提示、验证脚本或登录表单；也可能是 HTTP 200。CLI 报 `CHALLENGE_REQUIRED`、`RESTRICTED_RESPONSE` 或交互能力不支持时，不是选择器失效的证据。
+**症状**：响应只有等待提示、验证脚本、图片验证码或登录表单；也可能是 HTTP 200。CLI 报 `CHALLENGE_REQUIRED`、`RESTRICTED_RESPONSE` 或能力不支持时，不是选择器失效的证据。
 
 **手机 App：保留用户可以操作的原路径。** 追踪原书源 `ajax(...) → java.webView / java.startBrowserAwait` 的调用链，确认用户完成验证后如何回到解析。不能因为 CLI 不解验证码，就在 `bookList` 顶层对验证页一律 `throw`，也不能把原有 `ajax` 助手替换成裸 `java.connect()`，截断 App 的 WebView 或人工入口。
 
 **仅修已证实的缺陷。** 遇到无界 `do ... while (no-js)`，保留原人工入口，限制返回后的复查次数，例如用户完成操作后只复查一次；仍受限就结束并提示用户，不能自动刷新反复试。移除打印 Cookie、令牌、完整头或登录源码的 `java.log`。没有真机证据时明确标注「App 人工流程未验证」。
 
-**服务器 CLI：遇验证即停。** 不自动点击、求解、提交验证码，不执行挑战脚本来过关，不换域名、用户身份或分支继续试。只报状态、失败阶段、规则和请求数。脱敏快照可以验证正常页面的解析，不能证明真实验证已通过。
-
+**CLI 区分两类验证**：
+- **被动浏览器环境 JS 等待**（如 `_cf_chl_opt`、`Just a moment...`、`no-js`、`somework` 自动设 Cookie 并跳转）：非 `--no-cookies` 模式下允许标准非 headless 浏览器自然加载等待通过并同步 Cookie（`offline` 与 `--live` 一致，零 stealth、零自动点击、全跳计费）；等待结束仍滞留则干净停报 `CHALLENGE_REQUIRED` 且不执行 `webJs`。
+- **交互式人机验证码 / 登录墙**（图片验证码、滑块、Turnstile、搜索验证、登录表单、401/403/429）：默认立即停报 `CHALLENGE_REQUIRED` / `RESTRICTED_RESPONSE`。仅在用户显式启用 `--interactive-browser` 且本机存在真实可见桌面时，才弹出系统浏览器窗口由人工亲自完成验证，通过后把 Cookie 与有效 UA 原子写入 `0600` `--session-state` 供后续复用；无真实桌面严格报 `NO_DESKTOP_DISPLAY`（退出 6），关闭窗口或超时不报成功且不覆写既有状态。
 ### 6. 访问过密，出现 429、封 IP 或账号风险
 
 **定位**：比较 `budget.usedRequests`、`redirectHops`、`jsNetworkCalls` 和各阶段请求，查逐行 `ajax`、重复取末页、跳转链和浏览器子资源。一次 `run` 并不等于一次 HTTP 请求。
@@ -208,7 +209,7 @@ git clone --recurse-submodules https://github.com/jiwangyihao/legado-cli.git "$t
 legado-cli --version
 ```
 
-以上是临时安装。长期配置见[中文安装指南](https://github.com/jiwangyihao/legado-cli/blob/main/README.md) / [English](https://github.com/jiwangyihao/legado-cli/blob/main/README.en.md)。WebView 另需完整 Chromium、Python 3、Xvfb、xauth、Bubblewrap 和隔离支持，按[开发指南](https://github.com/jiwangyihao/legado-cli/blob/main/docs/DEVELOPMENT.md)检查 `health`。不要关闭沙箱。会话是私有 0600 明文文件，使用后清理；只在另有授权时通过 0600 `--cred-file` 或隔离的 `LEGADO_CLI_CRED_` 环境变量提供凭据，绝不写入书源、夹具、日志或提交。
+以上是临时安装。长期配置见[中文安装指南](https://github.com/jiwangyihao/legado-cli/blob/main/README.md) / [English](https://github.com/jiwangyihao/legado-cli/blob/main/README.en.md)。WebView 自动发现系统已安装的 Chrome/Chromium/Edge（或 `LEGADO_CHROMIUM`），使用浏览器内置沙箱与独立 `0700` 临时配置目录（无需 Bubblewrap）；Linux 无头非交互加载按需使用 `Xvfb`，交互验证需真实桌面显示。会话是私有 `0600` 明文文件，使用后清理；只在另有授权时通过 `0600` `--cred-file` 或隔离的 `LEGADO_CLI_CRED_` 环境变量提供凭据，绝不写入书源、夹具、日志或提交。
 
 | 退出码 | 含义 | 下一步 |
 |---|---|---|
@@ -216,5 +217,5 @@ legado-cli --version
 | 2 | 参数、模式或选源不明确 | 查看候选索引，修正互斥选项。 |
 | 3 | JSON、字段或语法校验失败 | 看 `data.sources[].errors`，先修输入。 |
 | 4 | 准入、限速、预算或验证阻断 | 停止，查看 `diagnostics[].code`，不绕过。 |
-| 5 | 传输、规则、`NO_BOOK` 或 `FIXTURE_MISS` | 从第一处异常定位；缺快照不等于网页无内容。 |
-| 6 | `UNSUPPORTED_CAPABILITY` | 查看 `capabilities.unsupported`，说明需要的环境或人工操作。 |
+| 5 | 传输、规则、`NO_BOOK`、`TIMEOUT` 或 `FIXTURE_MISS` | 从第一处异常定位；缺快照不等于网页无内容。 |
+| 6 | `UNSUPPORTED_CAPABILITY`、`NO_DESKTOP_DISPLAY` 或 `BROWSER_SANDBOX_REQUIRED` | 查看 `diagnostics[].code` / `capabilities.unsupported`，确认桌面环境、非特权用户沙箱或人工操作。 |

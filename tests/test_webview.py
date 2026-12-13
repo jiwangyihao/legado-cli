@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -38,11 +39,12 @@ class Local(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, args=(0.05,), daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith('LEGADO_CLI_CRED_')}
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith('LEGADO_CLI_CRED_') and k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'LEGADO_TEST_DESKTOP_DISPLAY')}
         self.env['LEGADO_CLI_LOCK_DIR'] = str(self.root / 'locks')
+        self.env['LEGADO_TEST_ALLOW_NO_SANDBOX'] = '1'
         self.source = dict(bookSourceName='Mock', bookSourceUrl=self.url, enabledCookieJar=True,
                            searchUrl='/start', ruleSearch=dict(bookList='tag.a', name='text', bookUrl='href'))
-
     def invoke(self, *args, code=0):
         result = subprocess.run([CLI, *args], env=self.env, text=True, capture_output=True, timeout=50)
         self.assertNotIn('PRIVATE123', result.stdout + result.stderr)
@@ -177,3 +179,203 @@ class Bridge(Local):
             self.assertEqual(doc['diagnostics'][0]['code'], expected)
             self.assertEqual(doc['budget']['usedRequests'], 1)
         self.assertEqual(self.paths(), ['/start','/start'])
+
+    def _start_test_xvfb(self):
+        for num in range(60, 96):
+            sock = f'/tmp/.X11-unix/X{num}'
+            if os.path.exists(sock):
+                continue
+            proc = subprocess.Popen(['Xvfb', f':{num}', '-screen', '0', '800x1000x24', '-ac', '-nolisten', 'tcp'],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda p=proc: (p.kill(), p.wait()))
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                if os.path.exists(sock):
+                    return f':{num}'
+                time.sleep(0.05)
+            proc.kill()
+            proc.wait()
+        self.fail('no free Xvfb display')
+
+    def _drive_x11(self, display, mode):
+        xenv = dict(os.environ, DISPLAY=display)
+        deadline = time.monotonic() + 15
+        wid = None
+        while time.monotonic() < deadline and not wid:
+            r = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', ''], env=xenv,
+                               capture_output=True, text=True)
+            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+            if lines:
+                wid = lines[-1]
+                break
+            time.sleep(0.15)
+        if not wid:
+            return
+        time.sleep(0.5)
+        if mode == 'close':
+            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['xdotool', 'key', '--window', wid, 'ctrl+w'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.4)
+            subprocess.run(['xdotool', 'windowkill', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            subprocess.run(['xdotool', 'mousemove', '--window', wid, '200', '300', 'click', '1'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.2)
+            subprocess.run(['xdotool', 'type', '--delay', '25', 'SOLVE'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(['xdotool', 'key', 'Return'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    def test_interactive_disabled_and_no_desktop(self):
+        captcha = '<html><body><p>请输入图片中的验证码</p><form action="/verify"><input name="code"></form></body></html>'
+        self.server.pages['/start'] = (200, captcha, {})
+        doc = self.search(code=4)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
+        doc = self.search('--interactive-browser', code=6)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'NO_DESKTOP_DISPLAY')
+        self.server.pages['/start'] = (200, '<a href="/b">Seed</a>', {})
+        self.source['ruleSearch']['name'] = "@js:java.startBrowserAwait('" + self.url + "/captcha','Verify').body()"
+        doc = self.search(code=6)
+        self.assertEqual(doc['capabilities']['unsupported'], ['interactiveVerification'])
+        doc = self.search('--interactive-browser', code=6)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'NO_DESKTOP_DISPLAY')
+
+    def test_interactive_cancel_and_timeout_preserve_session_state(self):
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<form action="/verify"><input style="position:fixed;left:0;top:0;width:100vw;height:100vh" name="code"></form></body></html>')
+        arrived = threading.Event()
+        class WatchPages(dict):
+            def get(self, key, default=None):
+                if key == '/start':
+                    arrived.set()
+                return super().get(key, default)
+        self.server.pages = WatchPages({'/start': (200, captcha, {})})
+        session = self.root / 'keep.session.json'
+        initial = json.dumps({'sentinel': 'PRESERVED'})
+        session.write_text(initial)
+        os.chmod(session, 0o600)
+        ino = session.stat().st_ino
+        doc = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '2200', code=5)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'TIMEOUT')
+        self.assertEqual(session.read_text(), initial)
+        self.assertEqual(session.stat().st_ino, ino)
+        arrived.clear()
+        def closer():
+            if arrived.wait(10):
+                self._drive_x11(display, 'close')
+        t = threading.Thread(target=closer, daemon=True)
+        t.start()
+        doc = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '15000', code=4)
+        t.join(timeout=5)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
+        self.assertEqual(session.read_text(), initial)
+        self.assertEqual(session.stat().st_ino, ino)
+
+    def test_interactive_human_solve_persists_0600_and_reuses(self):
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        arrived = threading.Event()
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<form action="/verify" method="get">'
+                   '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                   '<button type="submit">Go</button></form></body></html>')
+        server = self.server
+        class ProtectedHandler(Pages):
+            def do_GET(self):
+                self.server.seen.append((self.path, self.headers))
+                cookie = self.headers.get('Cookie', '')
+                ua = self.headers.get('User-Agent', '')
+                if self.path == '/start':
+                    if 'clearance=PRIVATE123' in cookie and 'wv)' in ua:
+                        body = '<a href="/book">VerifiedBook</a>'
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body.encode())))
+                        self.end_headers()
+                        self.wfile.write(body.encode())
+                        return
+                    if 'wv)' in ua:
+                        arrived.set()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(captcha.encode())))
+                    self.end_headers()
+                    self.wfile.write(captcha.encode())
+                    return
+                if self.path.startswith('/verify') and 'code=SOLVE' in self.path:
+                    self.send_response(302)
+                    self.send_header('Set-Cookie', 'clearance=PRIVATE123; HttpOnly; Path=/')
+                    self.send_header('Location', '/start')
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+        server.RequestHandlerClass = ProtectedHandler
+        session = self.root / 'verified.session.json'
+        def human():
+            if arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=human, daemon=True)
+        t.start()
+        doc1 = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '20000')
+        t.join(timeout=5)
+        self.assertEqual(doc1['data']['search'][0]['name'], 'VerifiedBook')
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(session.read_text())
+        entry = next(iter(saved.values()))
+        self.assertIn('wv)', entry['userAgent'])
+        self.env.pop('LEGADO_TEST_DESKTOP_DISPLAY', None)
+        self.server.seen.clear()
+        doc2 = self.search('--session-state', session)
+        self.assertEqual(doc2['data']['search'][0]['name'], 'VerifiedBook')
+        self.assertEqual(doc2['budget']['usedRequests'], 1)
+        self.assertEqual(self.paths(), ['/start'])
+        self.assertIn('clearance=PRIVATE123', self.server.seen[0][1].get('Cookie', ''))
+        self.assertIn('wv)', self.server.seen[0][1].get('User-Agent', ''))
+
+    def test_interactive_start_browser_await(self):
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        arrived = threading.Event()
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<form action="/verify" method="get">'
+                   '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                   '<button type="submit">Go</button></form></body></html>')
+        class AwaitHandler(Pages):
+            def do_GET(self):
+                self.server.seen.append((self.path, self.headers))
+                if self.path == '/start':
+                    body = '<a href="/book">Seed</a>'
+                elif self.path == '/gate':
+                    arrived.set()
+                    body = captcha
+                elif self.path.startswith('/verify') and 'code=SOLVE' in self.path:
+                    self.send_response(302)
+                    self.send_header('Set-Cookie', 'await_ok=PRIVATE123; Path=/')
+                    self.send_header('Location', '/unlocked')
+                    self.end_headers()
+                    return
+                elif self.path == '/unlocked':
+                    body = '<div id="u">AWAIT_PASS</div>'
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(body.encode())))
+                self.end_headers()
+                self.wfile.write(body.encode())
+        self.server.RequestHandlerClass = AwaitHandler
+        self.source['ruleSearch']['name'] = ("@js:var r=java.startBrowserAwait('" + self.url +
+            "/gate','Verify');org.jsoup.Jsoup.parse(r.body()).select('#u').text()")
+        session = self.root / 'await.session.json'
+        def human():
+            if arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=human, daemon=True)
+        t.start()
+        doc = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '20000')
+        t.join(timeout=5)
+        self.assertEqual(doc['data']['search'][0]['name'], 'AWAIT_PASS')
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)

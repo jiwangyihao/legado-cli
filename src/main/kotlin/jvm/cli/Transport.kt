@@ -91,10 +91,11 @@ object Transport {
         var request = chain.request()
         var prior: Response? = null
         val anonymous = budget.args.anonymous
-        val useCookies = !anonymous && request.header(CookieManager.cookieJarHeader) == "1"
         val follow = request.tag(JsoupConnection::class.java) == null
+        var escalated = false
         while (true) {
             val url = request.url
+            val useCookies = !anonymous && (request.header(CookieManager.cookieJarHeader) == "1" || (url.origin() == origin && Session.hasCookies()))
             val builder = request.newBuilder().removeHeader(CookieManager.cookieJarHeader)
             if (budget.args.live) builder.header("Connection", "close")
             if (anonymous || url.origin() != origin) {
@@ -102,9 +103,16 @@ object Transport {
                     Secrets.header(name, request.header(name).orEmpty())
                     builder.removeHeader(name)
                 }
-            } else Session.headers.forEach { (key,value) -> builder.header(key,value) }
+            } else {
+                Session.userAgent?.let { ua ->
+                    val cur = request.header("User-Agent")
+                    if (cur.isNullOrBlank() || cur == io.legado.app.help.config.AppConfig.userAgent) builder.header("User-Agent", ua)
+                }
+                Session.headers.forEach { (key,value) -> builder.header(key,value) }
+            }
             val outgoing = if (useCookies) CookieManager.loadRequest(builder.build()) else builder.build()
             val lease = budget.admit(url.toString(),request.method,js,prior != null)
+            var needInteractive = false
             lease.use {
                 val log = it.record
                 log["requestHeaders"] = Secrets.headers(outgoing.headers.toMap())
@@ -119,16 +127,23 @@ object Transport {
                     log["responseHeaders"] = Secrets.headers(res.headers.toMap())
                     res.headers("Set-Cookie").forEach { value -> Secrets.header("Set-Cookie",value) }
                     val location = res.header("Location").orEmpty()
-                    budget.screen(res.code,location,res.header("cf-mitigated").equals("challenge",true))
-                    if (res.isRedirect && loginLocation.containsMatchIn(location)) Guard.abort(Stop("RESTRICTED_RESPONSE",4))
+                    var restrictedCode = budget.checkRestricted(res.code,location,res.header("cf-mitigated").equals("challenge",true))
+                    if (restrictedCode == null && res.isRedirect && loginLocation.containsMatchIn(location)) restrictedCode = "RESTRICTED_RESPONSE"
                     val stream = res.body.byteStream()
                     val bytes = stream.readNBytes(16 * 1024 * 1024 + 1)
                     if (bytes.size > 16 * 1024 * 1024) Guard.abort(Stop("RESPONSE_LIMIT",4))
                     val type = res.body.contentType()
-                    if (type == null || type.type == "text" || type.subtype.contains("json") || type.subtype.contains("xml") || type.subtype.contains("javascript")) {
+                    if (restrictedCode == null && (type == null || type.type == "text" || type.subtype.contains("json") || type.subtype.contains("xml") || type.subtype.contains("javascript"))) {
                         val charset = type?.charset() ?: charset(EncodingDetect.getHtmlEncode(bytes))
                         log["charset"] = charset.name()
-                        budget.screen(res.code, String(bytes,charset))
+                        restrictedCode = budget.checkRestricted(res.code, String(bytes,charset))
+                    }
+                    if (restrictedCode != null) {
+                        if (budget.args.interactiveBrowser && !escalated && res.code != 429) {
+                            needInteractive = true
+                            return@use
+                        }
+                        Guard.abort(Stop(restrictedCode, 4))
                     }
                     if (useCookies) {
                         CookieManager.saveResponse(res)
@@ -146,6 +161,12 @@ object Transport {
                         }
                     }.build()
                 }
+            }
+            if (needInteractive) {
+                escalated = true
+                val verified = Browser.interactive(url.toString(), "Verification")
+                return Response.Builder().request(outgoing).protocol(Protocol.HTTP_1_1).message("OK")
+                    .code(200).body(verified.body.orEmpty().toByteArray().toResponseBody("text/html; charset=utf-8".toMediaTypeOrNull())).build()
             }
         }
     }
