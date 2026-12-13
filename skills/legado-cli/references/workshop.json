@@ -1,0 +1,44 @@
+{
+  "query": "River",
+  "source": {
+    "bookSourceName": "纸上书架（离线练习）",
+    "bookSourceUrl": "https://shelf.invalid/",
+    "bookSourceType": 0,
+    "searchUrl": "/find?q={{key}}",
+    "ruleSearch": {
+      "bookList": "class.hit",
+      "name": "tag.a@text",
+      "bookUrl": "tag.a@href",
+      "author": "class.author@text##^作者：##"
+    },
+    "ruleBookInfo": {
+      "name": "tag.h1@text",
+      "author": "@XPath://span[@class='author']/text()",
+      "tocUrl": "@css:a#toc@href"
+    },
+    "ruleToc": {
+      "chapterList": "class.chapter",
+      "chapterName": "text",
+      "chapterUrl": "href",
+      "isVolume": "data-volume",
+      "nextTocUrl": "class.more@href"
+    },
+    "ruleContent": {
+      "content": "tag.article@html",
+      "nextContentUrl": "class.continue@href",
+      "replaceRegex": "##【推广开始】[\\s\\S]*?【推广结束】##"
+    },
+    "exploreUrl": "新书::/new",
+    "ruleExplore": {}
+  },
+  "responses": {
+    "https://shelf.invalid/find?q=River": "<a href='/help'>帮助</a><div class='hit'><a href='/book/7'>River</a><span class='author'>作者：林舟</span></div>",
+    "https://shelf.invalid/book/7": "<h1>River</h1><span class='author'>林舟</span><a id='toc' href='/toc/1'>查看目录</a>",
+    "https://shelf.invalid/toc/1": "<span class='chapter' data-volume='1'>第一卷</span><a class='chapter' href='/read/1'>第一章 潮起</a><a class='more' href='/toc/2'>下页</a>",
+    "https://shelf.invalid/toc/2": "<a class='chapter' href='/read/2'>第二章 入海</a><a class='more' href='/toc/1'>回到首页</a>",
+    "https://shelf.invalid/read/1": "<article><p>渡口的灯亮了。</p><p>【推广开始】</p></article><a class='continue' href='/read/1-2'>本章下一页</a>",
+    "https://shelf.invalid/read/1-2": "<article><p>【推广结束】</p><p>※※※</p><p>船靠岸了。</p></article><a class='next-chapter' href='/read/2'>下一章</a>",
+    "https://shelf.invalid/read/2": "<article><p>这里是第二章。</p></article>",
+    "https://shelf.invalid/new": "<div class='hit'><a href='/book/8'>Estuary</a><span class='author'>作者：许川</span></div>"
+  }
+}
