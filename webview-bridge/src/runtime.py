@@ -552,6 +552,10 @@ class Browser:
         if os.name == 'nt' and self.desktop is not None:
             self._focus_windows_browser()
         return version['product'].split('/')[1]
+    def is_alive(self):
+        if self.ws is not None:
+            return True
+        return self.proc.poll() is None
 
     def send(self, method, **params):
         self.sequence += 1

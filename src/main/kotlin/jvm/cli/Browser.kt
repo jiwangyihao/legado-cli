@@ -153,17 +153,48 @@ object Browser {
         if (testDisplay.isNotEmpty() && x11SocketExists(testDisplay)) return true
         return false
     }
-    private fun invokeBridge(request: Row, timeout: Int): JsonObject {
+    private fun emitEvent(event: String, fields: Map<String, Any?> = emptyMap()) {
+        val payload = linkedMapOf<String, Any?>("ts" to System.currentTimeMillis(), "source" to "cli", "event" to event)
+        payload.putAll(fields)
+        val line = json.toJson(Secrets.sanitize(json.toJsonTree(payload))) + "\n"
+        runCatching {
+            System.err.print(line)
+            System.err.flush()
+        }
+        val logPath = System.getenv("LEGADO_EVENT_LOG")?.trim().orEmpty()
+        if (logPath.isNotEmpty()) {
+            runCatching {
+                val p = Path.of(logPath).toAbsolutePath()
+                p.parent?.let { Files.createDirectories(it) }
+                if (isPosixFs(p) && !Files.exists(p, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                    Files.createFile(p, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(privateMode))
+                }
+                Files.writeString(p, line, java.nio.charset.StandardCharsets.UTF_8,
+                    java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+            }
+        }
+    }
+    private fun interactiveTimeoutMs(): Int {
+        if (budget.args.has("interactive-timeout-ms")) return budget.args.number("interactive-timeout-ms", 0, 0)
+        val envVal = System.getenv("LEGADO_INTERACTIVE_TIMEOUT_MS")?.trim()?.toIntOrNull()
+        if (envVal != null && envVal > 0) return envVal
+        return 0
+    }
+    private fun invokeBridge(request: Row, timeout: Int, inheritStderr: Boolean = false): JsonObject {
         Guard.check()
         val cmd = bridgeCommand()
         val process = ProcessBuilder(cmd).apply {
             environment().keys.removeIf { it.startsWith("LEGADO_CLI_CRED_") }
-            redirectError(ProcessBuilder.Redirect.DISCARD)
+            redirectError(if (inheritStderr) ProcessBuilder.Redirect.INHERIT else ProcessBuilder.Redirect.DISCARD)
         }.start()
         val read = CompletableFuture.supplyAsync { process.inputStream.use { it.readNBytes(32*1024*1024) } }
         try {
             process.outputStream.bufferedWriter().use { json.toJson(request,it) }
-            if (!process.waitFor(timeout.toLong()+6000,TimeUnit.MILLISECONDS)) Guard.abort(Stop("TIMEOUT",5))
+            if (timeout <= 0) {
+                process.waitFor()
+            } else if (!process.waitFor(timeout.toLong()+6000,TimeUnit.MILLISECONDS)) {
+                Guard.abort(Stop("TIMEOUT",5))
+            }
             val reply = json.fromJson(String(read.get(2,TimeUnit.SECONDS)),JsonObject::class.java) ?: unsupported("webView")
             Guard.check()
             return reply
@@ -186,8 +217,8 @@ object Browser {
             else -> Guard.abort(Stop("WEBVIEW_ERROR",5))
         }
     }
-    private fun call(request: Row, timeout: Int): JsonObject {
-        val reply = invokeBridge(request, timeout)
+    private fun call(request: Row, timeout: Int, inheritStderr: Boolean = false): JsonObject {
+        val reply = invokeBridge(request, timeout, inheritStderr)
         if (reply["ok"]?.asBoolean != true) failReply(reply)
         return reply
     }
@@ -216,7 +247,7 @@ object Browser {
         if (!budget.args.interactiveBrowser) unsupported("interactiveVerification")
         if (!hasDesktopDisplay()) Guard.abort(Stop("NO_DESKTOP_DISPLAY",6))
         val targetUrl = url.takeIf { it.isNotBlank() } ?: "about:blank"
-        val timeout = if (budget.args.has("timeout-ms")) budget.timeout else maxOf(budget.timeout, 120_000)
+        val timeout = interactiveTimeoutMs()
         val headers = prepareHeaders(targetUrl, headerMap)
         val js = com.script.rhino.rhinoContextOrNull != null
         val res = Admission(budget, js, interactive = true).use { admission ->
@@ -224,11 +255,17 @@ object Browser {
                 "headers" to headers,"cookies" to Session.outgoing(targetUrl),"sourceRegex" to sourceRegex.orEmpty(),
                 "overrideUrlRegex" to overrideUrlRegex.orEmpty(),"delayTimeMs" to delayTime,"timeoutMs" to timeout,
                 "encoding" to "UTF-8","budget" to admission.config,"allowedOrigins" to budget.allowed,
-                "mode" to if (budget.args.live) "live" else "offline","interactive" to true,"title" to title),timeout)
+                "mode" to if (budget.args.live) "live" else "offline","interactive" to true,"title" to title),timeout,inheritStderr = true)
         }
         val finalUrl = res.str("finalUrl").ifBlank { targetUrl }
         res.getAsJsonArray("cookies")?.let { Session.sync(finalUrl,it.map { c -> c.asJsonObject }) }
         Session.updateUserAgent(res.str("effectiveUserAgent"))
+        val (cookieCount, hasCf) = Session.cookieSummary()
+        val savedOk = runCatching { Session.save(); true }.getOrElse {
+            emitEvent("session_save_warning", row("errorType" to it.javaClass.simpleName))
+            false
+        }
+        emitEvent("session_saved", row("saved" to (savedOk && Session.hasPath()), "cookieCount" to cookieCount, "hasCfClearance" to hasCf))
         val diag = res.obj("diagnostics")
         Hooks.current?.web?.add(row("headless" to diag.get("headless"),"interactive" to true,"admittedRequests" to diag.get("admittedRequests"),
             "redirectHops" to diag.get("redirectHops"),"cookieCount" to res.getAsJsonArray("cookies")?.size()))

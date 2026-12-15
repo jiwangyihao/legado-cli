@@ -255,17 +255,20 @@ class Bridge(Local):
         session.write_text(initial)
         os.chmod(session, 0o600)
         ino = session.stat().st_ino
-        doc = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '2200', code=5)
+        self.env['LEGADO_INTERACTIVE_TIMEOUT_MS'] = '2200'
+        doc = self.search('--interactive-browser', '--session-state', session, code=5)
         self.assertEqual(doc['diagnostics'][0]['code'], 'TIMEOUT')
         self.assertEqual(session.read_text(), initial)
         self.assertEqual(session.stat().st_ino, ino)
+        self.env.pop('LEGADO_INTERACTIVE_TIMEOUT_MS', None)
         arrived.clear()
         def closer():
             if arrived.wait(10):
                 self._drive_x11(display, 'close')
         t = threading.Thread(target=closer, daemon=True)
         t.start()
-        doc = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '15000', code=4)
+        # Indefinite interactive wait (default timeoutMs=0) still exits cleanly on window close.
+        doc = self.search('--interactive-browser', '--session-state', session, code=4)
         t.join(timeout=5)
         self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
         self.assertEqual(session.read_text(), initial)
@@ -576,3 +579,74 @@ class Bridge(Local):
         self.assertEqual(doc2['data']['search'][0]['name'], 'ExplicitUaOk')
         self.assertEqual(self.server.seen[0][1].get('User-Agent'), edg_ua)
         self.assertIn('clearance=PRIVATE123', self.server.seen[0][1].get('Cookie', ''))
+
+    def test_interactive_indefinite_event_log_and_immediate_session_save(self):
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        event_log = self.root / 'events.jsonl'
+        self.env['LEGADO_EVENT_LOG'] = str(event_log)
+        arrived = threading.Event()
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<form action="/verify" method="get">'
+                   '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                   '<button type="submit">Go</button></form></body></html>')
+        class ImmediateSaveHandler(Pages):
+            def do_GET(self):
+                self.server.seen.append((self.path, self.headers))
+                cookie = self.headers.get('Cookie', '')
+                if self.path == '/start':
+                    if 'cf_clearance=PRIVATE123' in cookie:
+                        # Deliberately return a page with no <a> book card so search fails with NO_BOOK AFTER verification.
+                        body = '<html><head><title>Empty Results</title></head><body><p>No books</p></body></html>'
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body.encode())))
+                        self.end_headers()
+                        self.wfile.write(body.encode())
+                        return
+                    if 'wv)' in self.headers.get('User-Agent', ''):
+                        arrived.set()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(captcha.encode())))
+                    self.end_headers()
+                    self.wfile.write(captcha.encode())
+                    return
+                if self.path.startswith('/verify') and 'code=SOLVE' in self.path:
+                    self.send_response(302)
+                    self.send_header('Set-Cookie', 'cf_clearance=PRIVATE123; HttpOnly; Path=/')
+                    self.send_header('Location', '/start')
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+        self.server.RequestHandlerClass = ImmediateSaveHandler
+        session = self.root / 'immediate.session.json'
+        def human():
+            if arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=human, daemon=True)
+        t.start()
+        # Default indefinite interactive wait (timeoutMs=0); search fails downstream with NO_BOOK (exit 5)
+        # yet session MUST already be persisted immediately upon verification pass!
+        doc = self.search('--interactive-browser', '--session-state', session, code=5)
+        t.join(timeout=5)
+        self.assertEqual(doc['diagnostics'][0]['code'], 'NO_BOOK')
+        self.assertTrue(session.is_file())
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
+        saved = json.loads(session.read_text())
+        entry = next(iter(saved.values()))
+        self.assertTrue(any(c.get('name') == 'cf_clearance' for c in entry['cookies'].values()))
+        self.assertTrue(event_log.is_file())
+        self.assertEqual(event_log.stat().st_mode & 0o777, 0o600)
+        raw_log = event_log.read_text()
+        self.assertNotIn('PRIVATE123', raw_log)
+        events = [json.loads(line) for line in raw_log.splitlines() if line.strip()]
+        names = [e['event'] for e in events]
+        for req_ev in ('browser_launched', 'nav_state', 'verification_passed', 'session_saved', 'interactive_exit'):
+            self.assertIn(req_ev, names)
+        launched = next(e for e in events if e['event'] == 'browser_launched')
+        self.assertEqual(launched['timeoutMs'], 0)
+        saved_ev = next(e for e in events if e['event'] == 'session_saved')
+        self.assertTrue(saved_ev['saved'])
+        self.assertTrue(saved_ev['hasCfClearance'])

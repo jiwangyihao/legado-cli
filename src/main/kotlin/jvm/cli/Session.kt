@@ -155,6 +155,12 @@ object Session {
         if (!ua.isNullOrBlank()) userAgent = ua
     }
     fun hasCookies(): Boolean = cookies.isNotEmpty() || domains.any { CookieStore.getCookie(it).isNotBlank() }
+    fun hasPath(): Boolean = path != null
+    fun cookieSummary(): Pair<Int, Boolean> {
+        val hasCf = cookies.values.any { it.str("name") == "cf_clearance" && it.str("value").isNotBlank() } ||
+            domains.any { CookieStore.cookieToMap(CookieStore.getCookie(it))["cf_clearance"]?.isNotBlank() == true }
+        return cookies.size to hasCf
+    }
     fun save() {
         val p = path ?: return
         val jar = domains.associateWith { CookieStore.getCookie(it) }

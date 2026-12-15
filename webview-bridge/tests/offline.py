@@ -1006,5 +1006,52 @@ class CrossPlatformCompat(unittest.TestCase):
         self.assertTrue(wv_off.use_fetch)
         with self.assertRaises(Stop):
             wv_off.handle({'method': 'Network.webSocketCreated', 'params': {}})
+
+    def test_indefinite_interactive_timeout_zero_and_event_log(self):
+        import bridge
+        import tempfile
+        import webview
+        from gate import Stop
+        from unittest import mock
+
+        log_file = Path(tempfile.mkdtemp(prefix='legado-ev-')) / 'events.jsonl'
+        self.addCleanup(lambda: os.path.exists(log_file.parent) and __import__('shutil').rmtree(log_file.parent, ignore_errors=True))
+        with mock.patch.dict(os.environ, {'LEGADO_EVENT_LOG': str(log_file)}):
+            emit = bridge._make_emitter(True, 'offline')
+            emit('browser_launched', pid=123, display='desktop', useFetch=False, timeoutMs=0)
+            emit('nav_state', httpStatus=200, url='https://example.invalid/search?secret=PRIVATE123', title='Books\nLine2', hasCfClearance=True)
+        self.assertEqual(log_file.stat().st_mode & 0o777, 0o600)
+        raw = log_file.read_text()
+        self.assertNotIn('PRIVATE123', raw)
+        lines = [json.loads(ln) for ln in raw.splitlines() if ln.strip()]
+        self.assertEqual([ln['event'] for ln in lines], ['browser_launched', 'nav_state'])
+        self.assertEqual(lines[1]['url'], 'https://example.invalid/search')
+        self.assertEqual(lines[1]['title'], 'Books Line2')
+
+        # interactive=True + timeoutMs=0 produces deadline=None and exits cleanly when browser dies.
+        class DeadCdp:
+            target_id = 't1'
+            def call(self, method, **params):
+                if method == 'Page.getFrameTree':
+                    return {'frameTree': {'frame': {'id': 'f1'}}}
+                return {}
+            def send(self, method, **params):
+                return 1
+            def event(self, timeout):
+                return None
+            def is_alive(self):
+                return False
+
+        emitted = []
+        resp = {'effectiveUserAgent': 'UA', 'clientHints': {}, 'finalUrl': None,
+                'diagnostics': {'navigations': 0, 'admittedRequests': 0, 'blockedRequests': 0, 'redirectHops': 0}}
+        req = {'url': 'http://127.0.0.1:8000/start', 'mode': 'live', 'interactive': True, 'timeoutMs': 0,
+               'budget': {'admissionUrl': 'http://127.0.0.1:9000/admit', 'admissionToken': 'tok'}}
+        wv = webview.WebView(DeadCdp(), req, resp, {}, deadline=None, emit=lambda ev, **kw: emitted.append((ev, kw)))
+        self.assertIsNone(wv.deadline)
+        with self.assertRaises(Stop) as ctx:
+            wv.load()
+        self.assertEqual(ctx.exception.status, 'CHALLENGE_REQUIRED')
+        self.assertEqual(ctx.exception.signals, ['window_closed'])
 if __name__ == '__main__':
     unittest.main(verbosity=2)

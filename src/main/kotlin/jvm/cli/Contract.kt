@@ -45,7 +45,7 @@ class Options(args: Array<String>) {
     init {
         val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser","keep-saved")
         val params = selectors + listOf("query","book-url","toc-url","chapter-url","explore-url","explore-index",
-            "fixture","timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at",
+            "fixture","timeout-ms","interactive-timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at",
             "legado-web","ws-port")
         var i = 1
         while (i < args.size) {
@@ -71,6 +71,7 @@ class Options(args: Array<String>) {
             if (has("ws-port")) requireArg(number("ws-port", 1, 1) <= 65535)
         } else {
             requireArg(!has("legado-web") && !has("ws-port") && !has("keep-saved"))
+            if (has("interactive-timeout-ms")) requireArg(interactiveBrowser)
             if (!static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
         }
         if (command in setOf("run","search","remote-debug")) requireArg(has("query"))

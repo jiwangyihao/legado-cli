@@ -175,11 +175,14 @@ class RequestPairing:
 
 
 class WebView:
-    def __init__(self, cdp, req, response, headers, deadline=None):
+    def __init__(self, cdp, req, response, headers, deadline=None, emit=None):
         self.cdp = cdp
         self.result = response
         self.stats = response['diagnostics']
         self.interactive = bool(req.get('interactive'))
+        self.emit = emit or (lambda *a, **kw: None)
+        self._last_nav_state = None
+        self._last_title = ''
         self.clear_since = None
         self.gate = Gate(req, self.stats)
         self.use_fetch = not (self.interactive and not self.gate.offline)
@@ -195,9 +198,13 @@ class WebView:
         if self.js is None and delay == 0:
             delay = 900
         self.delay = (100 + delay) / 1000
-        self.timeout_s = max(0.5, int(req.get('timeoutMs', 20000)) / 1000)
-        self.deadline = deadline if deadline is not None else (time.monotonic() + self.timeout_s)
-        self.passive_window = min(self.timeout_s, max(delay / 1000, 10.0))
+        raw_timeout_ms = int(req.get('timeoutMs', 0 if self.interactive else 20000))
+        self.timeout_s = max(0.5, raw_timeout_ms / 1000) if raw_timeout_ms > 0 else 0.0
+        if self.interactive and deadline is None and raw_timeout_ms <= 0:
+            self.deadline = None
+        else:
+            self.deadline = deadline if deadline is not None else (time.monotonic() + max(0.5, self.timeout_s))
+        self.passive_window = min(self.timeout_s or 10.0, max(delay / 1000, 10.0))
         self.passive_deadline = None
         self.passive_signals = []
         self.due = self.evaluation = self.loader = None
@@ -267,7 +274,7 @@ class WebView:
             except Stop:
                 raise
             except TimeoutError:
-                if not self.interactive or time.monotonic() >= self.deadline:
+                if not self.interactive or (self.deadline is not None and time.monotonic() >= self.deadline):
                     raise
                 self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='Failed')
                 return False
@@ -282,12 +289,32 @@ class WebView:
         self.cdp.call('Fetch.fulfillRequest', requestId=rid, **reply)
         return False
 
+    def _has_cf_clearance(self):
+        try:
+            cookies = self.cdp.call('Network.getAllCookies').get('cookies') or []
+            return any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)
+        except RuntimeError:
+            return False
+
+    def _emit_nav_state(self, status, url, title, has_cf=None):
+        if not self.interactive:
+            return
+        if has_cf is None:
+            has_cf = self._has_cf_clearance()
+        key = (status, url, title, bool(has_cf))
+        if key != self._last_nav_state:
+            self._last_nav_state = key
+            self.emit('nav_state', httpStatus=status, url=url, title=title, hasCfClearance=bool(has_cf))
+
     def document(self, allow_passive=False):
         if not self.use_fetch:
             try:
-                root = self.cdp.call('DOM.getDocument', depth=0)['root']
-                return self.cdp.call('DOM.getOuterHTML', nodeId=root['nodeId']).get('outerHTML') or ''
-            except RuntimeError:
+                root = self.cdp.call('DOM.getDocument', depth=0).get('root') or {}
+                node_id = root.get('nodeId')
+                if not node_id:
+                    return ''
+                return self.cdp.call('DOM.getOuterHTML', nodeId=node_id).get('outerHTML') or ''
+            except (RuntimeError, KeyError, TypeError):
                 return ''
         value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result'].get('value') or ''
         if not self.interactive:
@@ -299,24 +326,29 @@ class WebView:
         if self.interactive:
             url = self.result.get('finalUrl') or self.url
             status = self.result.get('httpStatus')
+            title = self._last_title
             if not self.use_fetch:
-                if status in (401, 403, 407, 429):
-                    self.clear_since = None
-                    self.due = time.monotonic() + 0.35
-                    return False
                 try:
                     info = self.cdp.call('Target.getTargetInfo', targetId=self.cdp.target_id).get('targetInfo') or {}
                     if info.get('url'):
                         url = info['url']
                         self.result['finalUrl'] = url
                     title = info.get('title') or ''
-                    if title and (re.search(r'(?i)just a moment|请稍候|請稍候|attention required|checking your browser', title)
-                                  or is_challenged(f'<title>{title}</title>', status, url)):
-                        self.clear_since = None
-                        self.due = time.monotonic() + 0.35
-                        return False
+                    self._last_title = title
                 except RuntimeError:
                     pass
+                self._emit_nav_state(status, url, title)
+                if status in (401, 403, 407, 429):
+                    self.clear_since = None
+                    self.due = time.monotonic() + 0.35
+                    return False
+                if title and (re.search(r'(?i)just a moment|请稍候|請稍候|attention required|checking your browser', title)
+                              or is_challenged(f'<title>{title}</title>', status, url)):
+                    self.clear_since = None
+                    self.due = time.monotonic() + 0.35
+                    return False
+            else:
+                self._emit_nav_state(status, url, title)
             body = self.document(allow_passive=True)
             if not body.strip() or is_challenged(body, status, url):
                 self.clear_since = None
@@ -457,6 +489,11 @@ class WebView:
             cdp.call('Network.setBypassServiceWorker', bypass=True)
             cdp.call('Network.setCacheDisabled', cacheDisabled=True)
             cdp.call('Runtime.enable')
+        else:
+            try:
+                cdp.call('DOM.enable')
+            except RuntimeError:
+                pass
         if self.interactive:
             cdp.call('Target.setDiscoverTargets', discover=True)
         else:
@@ -471,17 +508,33 @@ class WebView:
             nav['referrer'] = self.headers['referer']
         self.navigation = cdp.send('Page.navigate', **nav)
         while True:
-            remaining = self.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError()
-            wait = remaining if self.due is None else min(remaining, max(0, self.due - time.monotonic()))
+            if self.deadline is not None:
+                remaining = self.deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                wait = remaining if self.due is None else min(remaining, max(0, self.due - time.monotonic()))
+            else:
+                wait = 0.5 if self.due is None else min(0.5, max(0, self.due - time.monotonic()))
             message = cdp.event(wait)
             if message is None:
-                if time.monotonic() >= self.deadline:
+                if self.deadline is not None and time.monotonic() >= self.deadline:
                     raise TimeoutError()
-                finished = self.evaluate()
+                if self.deadline is None and self.due is None:
+                    if hasattr(cdp, 'is_alive') and not cdp.is_alive():
+                        raise Stop('CHALLENGE_REQUIRED', 'window_closed')
+                    finished = False
+                elif self.due is not None and time.monotonic() < self.due:
+                    finished = False
+                else:
+                    finished = self.evaluate()
             else:
                 finished = self.handle(message)
             if finished:
                 break
-        self.result['cookies'] = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]
+        cookies = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]
+        self.result['cookies'] = cookies
+        if self.interactive:
+            has_cf = any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)
+            self.emit('verification_passed', url=self.result.get('finalUrl') or self.url,
+                      httpStatus=self.result.get('httpStatus'), title=self._last_title,
+                      cookieCount=len(cookies), hasCfClearance=has_cf)
