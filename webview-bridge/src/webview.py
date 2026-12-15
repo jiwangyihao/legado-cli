@@ -13,34 +13,102 @@ OUTER_HTML = 'document.documentElement ? document.documentElement.outerHTML : ""
 COOKIE_FIELDS = ('name', 'value', 'domain', 'path', 'expires', 'httpOnly', 'secure', 'sameSite')
 
 
+def _platform_version(ver):
+    parts = [p for p in str(ver).split('.') if p]
+    while len(parts) < 3:
+        parts.append('0')
+    return '.'.join(parts[:3])
+
+
+def _ua_metadata(ua, chrome, android, mobile):
+    major = chrome.split('.')[0]
+    edge_m = re.search(r'(?:EdgA|Edg)/(\d+(?:\.\d+)*)', ua)
+    if edge_m:
+        edge_ver = edge_m.group(1)
+        edge_major = edge_ver.split('.')[0]
+        brands = [
+            dict(brand='Chromium', version=major),
+            dict(brand='Microsoft Edge', version=edge_major),
+            dict(brand='Not-A.Brand', version='99'),
+        ]
+        full_list = [
+            dict(brand='Chromium', version=chrome),
+            dict(brand='Microsoft Edge', version=edge_ver),
+            dict(brand='Not-A.Brand', version='99.0.0.0'),
+        ]
+    elif '; wv)' in ua or 'Version/' in ua:
+        brands = [
+            dict(brand='Chromium', version=major),
+            dict(brand='Android WebView', version=major),
+            dict(brand='Not-A.Brand', version='99'),
+        ]
+        full_list = [
+            dict(brand='Chromium', version=chrome),
+            dict(brand='Android WebView', version=chrome),
+            dict(brand='Not-A.Brand', version='99.0.0.0'),
+        ]
+    else:
+        brands = [
+            dict(brand='Chromium', version=major),
+            dict(brand='Google Chrome', version=major),
+            dict(brand='Not-A.Brand', version='99'),
+        ]
+        full_list = [
+            dict(brand='Chromium', version=chrome),
+            dict(brand='Google Chrome', version=chrome),
+            dict(brand='Not-A.Brand', version='99.0.0.0'),
+        ]
+    model = 'Pixel 8'
+    model_m = re.search(r'Android\s+[\d.]+;\s*([^;)]+?)(?:\s+Build/|\s*;\s*wv\)|\))', ua)
+    if model_m:
+        parsed_model = model_m.group(1).strip()
+        model = '' if parsed_model == 'K' else parsed_model
+    return brands, dict(
+        brands=brands,
+        fullVersionList=full_list,
+        fullVersion=chrome,
+        platform='Android',
+        platformVersion=_platform_version(android),
+        architecture='',
+        model=model,
+        mobile=mobile,
+        bitness='64',
+        wow64=False,
+    )
+
+
 def configure(cdp, request, response, version):
     profile = request.get('deviceProfile') or {}
     viewport = profile.get('viewport') or {'width': 412, 'height': 915}
-    android = str(profile.get('androidVersion', '14'))
-    chrome = profile.get('chromeVersion') or version
     locale = profile.get('locale', 'zh-CN')
     headers = {k.lower(): v for k, v in (request.get('headers') or {}).items()}
-    ua = (headers.get('user-agent') or '').strip() or (
-        f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
-        f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36')
+    explicit_ua = (headers.get('user-agent') or '').strip()
+    if explicit_ua:
+        ua = explicit_ua
+        chrome_m = re.search(r'Chrome/(\d+(?:\.\d+)*)', explicit_ua)
+        android_m = re.search(r'Android\s+(\d+(?:\.\d+)*)', explicit_ua)
+        chrome = chrome_m.group(1) if chrome_m else (profile.get('chromeVersion') or version)
+        android = android_m.group(1) if android_m else str(profile.get('androidVersion', '14'))
+    else:
+        chrome = profile.get('chromeVersion') or version
+        android = str(profile.get('androidVersion', '14'))
+        ua = (
+            f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
+            f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36')
     mobile = profile.get('isMobile', True)
-    brands = ['Chromium', 'Android WebView']
-    major = chrome.split('.')[0]
-    metadata = dict(brands=[dict(brand=b, version=major) for b in brands],
-                    fullVersionList=[dict(brand=b, version=chrome) for b in brands],
-                    platform='Android', platformVersion=android, architecture='arm',
-                    model='Pixel 8', mobile=mobile, bitness='64')
+    brands, metadata = _ua_metadata(ua, chrome, android, mobile)
+    accept_lang = headers.get('accept-language') or ('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7' if locale == 'zh-CN' else locale)
     cdp.call('Emulation.setDeviceMetricsOverride', **viewport, screenWidth=viewport['width'],
              screenHeight=viewport['height'], mobile=mobile,
-             deviceScaleFactor=profile.get('deviceScaleFactor', 2.625))
+             deviceScaleFactor=profile.get('deviceScaleFactor', 2.75))
     cdp.call('Emulation.setTouchEmulationEnabled', enabled=profile.get('hasTouch', True), maxTouchPoints=5)
     cdp.call('Emulation.setTimezoneOverride', timezoneId=profile.get('timezoneId', 'Asia/Shanghai'))
     cdp.call('Emulation.setLocaleOverride', locale=locale)
     cdp.call('Emulation.setUserAgentOverride', userAgent=ua, userAgentMetadata=metadata,
-             acceptLanguage=locale, platform='Linux armv8l')
+             acceptLanguage=accept_lang, platform='Linux armv8l')
     response['effectiveUserAgent'] = ua
     response['clientHints'] = {
-        'Sec-CH-UA': ', '.join(f'"{b}";v="{major}"' for b in brands),
+        'Sec-CH-UA': ', '.join(f'"{b["brand"]}";v="{b["version"]}"' for b in brands),
         'Sec-CH-UA-Mobile': '?1' if mobile else '?0', 'Sec-CH-UA-Platform': '"Android"',
     }
     return headers
@@ -114,6 +182,7 @@ class WebView:
         self.interactive = bool(req.get('interactive'))
         self.clear_since = None
         self.gate = Gate(req, self.stats)
+        self.use_fetch = not (self.interactive and not self.gate.offline)
         self.html = req.get('html')
         self.url = ((req.get('baseUrl') or req.get('url') or 'http://127.0.0.1/')
                     if self.html else req['url'])
@@ -286,7 +355,21 @@ class WebView:
         method, p = message.get('method'), message.get('params', {})
         if method in ('Network.loadingFinished', 'Network.loadingFailed'):
             self.requests.discard(p['requestId'])
+        if method == 'Network.responseReceived' and not self.use_fetch:
+            if p.get('type') == 'Document' and p.get('frameId') == self.frame:
+                resp = p.get('response') or {}
+                status = resp.get('status')
+                if status is not None:
+                    self.stats['navigations'] += 1
+                    self.result['httpStatus'] = status
+                    if resp.get('url'):
+                        self.result['finalUrl'] = resp['url']
+                    if status == 429:
+                        raise Stop('RESTRICTED_RESPONSE', 'HTTP_429', http_status=429)
+            return False
         if method in ('Network.requestWillBeSent', 'Fetch.requestPaused'):
+            if not self.use_fetch:
+                return False
             p = self.requests.receive(method, p)
             if p is None:
                 return False
@@ -330,7 +413,8 @@ class WebView:
                 detect(p['message'])
                 self.cdp.call('Page.handleJavaScriptDialog', accept=False)
         elif method == 'Network.webSocketCreated':
-            raise Stop('OFFLINE_BLOCKED')
+            if self.gate.offline:
+                raise Stop('OFFLINE_BLOCKED')
         elif method == 'Inspector.detached' or (method == 'Target.targetDestroyed' and p.get('targetId') == self.cdp.target_id):
             if self.interactive:
                 raise Stop('CHALLENGE_REQUIRED', 'window_closed')
@@ -354,8 +438,12 @@ class WebView:
             cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
         cdp.call('Page.setLifecycleEventsEnabled', enabled=True)
         self.frame = cdp.call('Page.getFrameTree')['frameTree']['frame']['id']
-        cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
-        self.navigation = cdp.send('Page.navigate', url=self.url)
+        if self.use_fetch:
+            cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
+        nav = {'url': self.url}
+        if not self.use_fetch and self.headers.get('referer'):
+            nav['referrer'] = self.headers['referer']
+        self.navigation = cdp.send('Page.navigate', **nav)
         while True:
             remaining = self.deadline - time.monotonic()
             if remaining <= 0:

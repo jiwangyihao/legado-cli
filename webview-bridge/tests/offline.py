@@ -327,7 +327,7 @@ class Offline(unittest.TestCase):
             brands = ', '.join('"{brand}";v="{version}"'.format(**item) for item in probe.pop('brands'))
             self.assertEqual(headers['Sec-CH-UA'], brands)
             self.assertGreater(probe['touch'], 0)
-            self.assertEqual(probe, dict(width=412, height=915, dpr=2.625, touch=probe['touch'],
+            self.assertEqual(probe, dict(width=412, height=915, dpr=2.75, touch=probe['touch'],
                                          lang='zh-CN', tz='Asia/Shanghai', mobile=True, platform='Android'))
             print('device', diag, probe, 'customUA' if custom else 'wv', 'UA+CH=equal', flush=True)
 
@@ -616,7 +616,7 @@ class CrossPlatformCompat(unittest.TestCase):
             self.assertIn('--remote-debugging-port=0', cmd)
             self.assertIn('--do-not-de-elevate', cmd)
             self.assertNotIn('--enable-automation', cmd)
-            self.assertIn('--window-size=460,960', cmd)
+            self.assertIn('--window-size=480,920', cmd)
             self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
             self.assertNotIn('LEGADO_CLI_CRED_COOKIE', env)
             cmd_bg, _, _ = runtime._launch_spec('C:\\Chrome\\chrome.exe', 'C:\\temp\\prof', desktop=None)
@@ -902,6 +902,86 @@ class CrossPlatformCompat(unittest.TestCase):
         b._focus_windows_browser()
         with mock.patch.object(runtime.os, 'name', 'nt'):
             b._focus_windows_browser()
+
+    def test_mobile_ua_metadata_and_live_interactive_no_fetch(self):
+        import webview
+        from gate import Stop
+
+        # 1. Explicit EdgA/135 UA is preserved verbatim with self-consistent Android metadata.
+        calls = []
+        class DummyCdp:
+            def __init__(self):
+                self.events = []
+            def call(self, method, **params):
+                calls.append((method, params))
+                if method == 'Page.getFrameTree':
+                    return {'frameTree': {'frame': {'id': 'f1'}}}
+                if method == 'Network.getAllCookies':
+                    return {'cookies': []}
+                return {}
+            def send(self, method, **params):
+                calls.append(('send:' + method, params))
+                return 1
+            def event(self, timeout):
+                return self.events.pop(0) if self.events else None
+
+        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
+        resp = {}
+        webview.configure(DummyCdp(), {'headers': {'User-Agent': edg_ua}}, resp, '158.0.8127.108')
+        self.assertEqual(resp['effectiveUserAgent'], edg_ua)
+        ua_call = dict(calls)['Emulation.setUserAgentOverride']
+        self.assertEqual(ua_call['platform'], 'Linux armv8l')
+        meta = ua_call['userAgentMetadata']
+        self.assertEqual(meta['platform'], 'Android')
+        self.assertEqual(meta['platformVersion'], '10.0.0')
+        self.assertEqual(meta['fullVersion'], '135.0.0.0')
+        self.assertEqual(meta['mobile'], True)
+        self.assertEqual(meta['wow64'], False)
+        self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, meta['brands'])
+        self.assertIn({'brand': 'Chromium', 'version': '135'}, meta['brands'])
+        self.assertIn({'brand': 'Not-A.Brand', 'version': '99'}, meta['brands'])
+        metrics_call = dict(calls)['Emulation.setDeviceMetricsOverride']
+        self.assertEqual(metrics_call['deviceScaleFactor'], 2.75)
+        self.assertEqual(metrics_call['mobile'], True)
+
+        # 2. Missing UA aligns to real running Chrome kernel version.
+        calls.clear()
+        resp2 = {}
+        webview.configure(DummyCdp(), {'headers': {}}, resp2, '158.0.8127.108')
+        self.assertIn('Chrome/158.0.8127.108', resp2['effectiveUserAgent'])
+        self.assertIn('; wv)', resp2['effectiveUserAgent'])
+        meta2 = dict(calls)['Emulation.setUserAgentOverride']['userAgentMetadata']
+        self.assertEqual(meta2['fullVersion'], '158.0.8127.108')
+        self.assertEqual(meta2['platformVersion'], '14.0.0')
+        self.assertIn({'brand': 'Android WebView', 'version': '158'}, meta2['brands'])
+
+        # 3. Live interactive skips Fetch.enable, tracks Document status passively, and allows WebSockets.
+        calls.clear()
+        cdp = DummyCdp()
+        r_live = {'effectiveUserAgent': edg_ua, 'clientHints': {}, 'finalUrl': None,
+                  'diagnostics': {'navigations': 0, 'admittedRequests': 0, 'blockedRequests': 0, 'redirectHops': 0}}
+        req_live = {'url': 'http://127.0.0.1:8000/start', 'mode': 'live', 'interactive': True,
+                    'budget': {'admissionUrl': 'http://127.0.0.1:9000/admit', 'admissionToken': 'tok'}}
+        wv_live = webview.WebView(cdp, req_live, r_live, {'referer': 'http://127.0.0.1:8000/'}, deadline=time.monotonic() + 10)
+        self.assertFalse(wv_live.use_fetch)
+        wv_live.frame = 'f1'
+        wv_live.navigation = 1
+        wv_live.handle({'method': 'Network.responseReceived',
+                        'params': {'type': 'Document', 'frameId': 'f1',
+                                   'response': {'status': 200, 'url': 'http://127.0.0.1:8000/ok'}}})
+        self.assertEqual(r_live['httpStatus'], 200)
+        self.assertEqual(r_live['finalUrl'], 'http://127.0.0.1:8000/ok')
+        self.assertEqual(r_live['diagnostics']['navigations'], 1)
+        # WebSocket creation is not blocked in live mode, but remains blocked in offline mode.
+        self.assertFalse(wv_live.handle({'method': 'Network.webSocketCreated', 'params': {}}))
+        req_off = {'url': 'http://127.0.0.1:8000/start', 'mode': 'offline', 'allowedOrigins': ['http://127.0.0.1:8000'],
+                   'interactive': True}
+        wv_off = webview.WebView(cdp, req_off, dict(r_live), {}, deadline=time.monotonic() + 10)
+        wv_off.navigation = 1
+        self.assertTrue(wv_off.use_fetch)
+        with self.assertRaises(Stop):
+            wv_off.handle({'method': 'Network.webSocketCreated', 'params': {}})
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

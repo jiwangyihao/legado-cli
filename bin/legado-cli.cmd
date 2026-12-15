@@ -19,5 +19,5 @@ if defined LEGADO_JAVA (
 ) else (
   set "JAVA_BIN=java"
 )
-"%JAVA_BIN%" -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dlegado.home="%HOME_DIR%" -Djava.security.manager=allow -Xmx512m -javaagent:"%LIB_DIR%\legado-cli.jar" -cp "%LIB_DIR%\*" legado.MainKt %*
+"%JAVA_BIN%" -Djava.net.useSystemProxies=true -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dlegado.home="%HOME_DIR%" -Djava.security.manager=allow -Xmx512m -javaagent:"%LIB_DIR%\legado-cli.jar" -cp "%LIB_DIR%\*" legado.MainKt %*
 exit /b %ERRORLEVEL%

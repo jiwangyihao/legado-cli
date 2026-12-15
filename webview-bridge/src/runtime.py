@@ -210,7 +210,7 @@ def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
     if use_ws:
         chrome.append('--do-not-de-elevate')
         if desktop is not None:
-            chrome.append('--window-size=460,960')
+            chrome.append('--window-size=480,920')
         else:
             chrome.append('--enable-automation')
         chrome.append('about:blank')
@@ -231,18 +231,18 @@ def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
                 env['XAUTHORITY'] = desktop['xauth']
             cmd = [
                 '/bin/sh', '-ec', 'printf "%s\\n" "$DISPLAY"; exec "$@" 3<&0 4>&1 </dev/null >/dev/null',
-                'webview', *chrome, '--ozone-platform=x11', '--window-size=460,960', 'about:blank',
+                'webview', *chrome, '--ozone-platform=x11', '--window-size=480,920', 'about:blank',
             ]
             return cmd, env, True
         env['XDG_RUNTIME_DIR'] = os.path.dirname(desktop['socket'])
         env['WAYLAND_DISPLAY'] = os.path.basename(desktop['socket'])
         cmd = [
             '/bin/sh', '-ec', 'printf "%s\\n" "$WAYLAND_DISPLAY"; exec "$@" 3<&0 4>&1 </dev/null >/dev/null',
-            'webview', *chrome, '--ozone-platform=wayland', '--window-size=460,960', 'about:blank',
+            'webview', *chrome, '--ozone-platform=wayland', '--window-size=480,920', 'about:blank',
         ]
         return cmd, env, True
     if desktop is not None:
-        chrome.append('--window-size=460,960')
+        chrome.append('--window-size=480,920')
     else:
         chrome.append('--enable-automation')
     chrome.append('about:blank')
@@ -453,7 +453,7 @@ class Browser:
                 or Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').exists()):
             raise SandboxRequired('browser sandbox unavailable')
 
-    def _focus_windows_browser(self, width=460, height=960):
+    def _focus_windows_browser(self, width=480, height=920):
         if os.name != 'nt':
             return
         try:

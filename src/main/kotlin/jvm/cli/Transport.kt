@@ -23,9 +23,19 @@ private object Egress : SecurityManager() {
     // OkHttp 5 can move a connect onto its fast-fallback worker.
     private val ports = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicInteger>()
     fun proceed(chain: Interceptor.Chain, request: Request): Response {
-        val port = request.url.port
-        ports.computeIfAbsent(port) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet()
-        try { return chain.proceed(request) } finally { ports.getValue(port).decrementAndGet() }
+        val admittedPorts = linkedSetOf(request.url.port)
+        if (Transport.budget.args.live) {
+            val h = request.url.host.lowercase()
+            if (h != "127.0.0.1" && h != "localhost" && h != "::1") {
+                runCatching { ProxySelector.getDefault()?.select(request.url.toUri()) }.getOrNull()?.forEach { proxy ->
+                    if (proxy.type() != Proxy.Type.DIRECT) {
+                        (proxy.address() as? InetSocketAddress)?.port?.takeIf { it > 0 }?.let { admittedPorts += it }
+                    }
+                }
+            }
+        }
+        admittedPorts.forEach { p -> ports.computeIfAbsent(p) { java.util.concurrent.atomic.AtomicInteger() }.incrementAndGet() }
+        try { return chain.proceed(request) } finally { admittedPorts.forEach { p -> ports.getValue(p).decrementAndGet() } }
     }
     override fun checkPermission(p: Permission) {
         if (p.name == "setSecurityManager" || p.name == "setFactory") unsupported("JVM.security")
@@ -45,9 +55,27 @@ object Transport {
     lateinit var budget: Budget
     private lateinit var responses: JsonObject
     lateinit var origin: String
-    private val base by lazy { OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
-        .fastFallback(false).retryOnConnectionFailure(false).proxy(Proxy.NO_PROXY).callTimeout(budget.timeout.toLong(),TimeUnit.MILLISECONDS)
-        .connectTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).readTimeout(budget.timeout.toLong(),TimeUnit.MILLISECONDS).build() }
+    private val base by lazy {
+        OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+            .fastFallback(false).retryOnConnectionFailure(false)
+            .apply {
+                if (!budget.args.live) proxy(Proxy.NO_PROXY)
+                else proxySelector(object : ProxySelector() {
+                    private val sys = ProxySelector.getDefault()
+                    override fun select(uri: URI): List<Proxy> {
+                        val h = uri.host?.lowercase().orEmpty()
+                        if (h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]") return listOf(Proxy.NO_PROXY)
+                        return sys?.select(uri)?.takeIf { it.isNotEmpty() } ?: listOf(Proxy.NO_PROXY)
+                    }
+                    override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) {
+                        sys?.connectFailed(uri, sa, ioe)
+                    }
+                })
+            }
+            .callTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
+            .connectTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).build()
+    }
     private val normal by lazy { build(false) }
     private val script by lazy { build(true) }
     fun client() = if (rhinoContextOrNull == null) normal else script
@@ -165,7 +193,13 @@ object Transport {
             }
             if (needInteractive) {
                 escalated = true
-                val verified = Browser.interactive(url.toString(), "Verification")
+                val safeHeaders = linkedMapOf<String, String>()
+                for (name in outgoing.headers.names()) {
+                    if (!Secrets.sensitive(name) && name.lowercase() !in setOf("connection", "host", "content-length", "accept-encoding")) {
+                        outgoing.header(name)?.let { safeHeaders[name] = it }
+                    }
+                }
+                val verified = Browser.interactive(url.toString(), "Verification", headerMap = safeHeaders)
                 return Response.Builder().request(outgoing).protocol(Protocol.HTTP_1_1).message("OK")
                     .code(200).body(verified.body.orEmpty().toByteArray().toResponseBody("text/html; charset=utf-8".toMediaTypeOrNull())).build()
             }

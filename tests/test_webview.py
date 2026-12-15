@@ -517,3 +517,62 @@ class Bridge(Local):
         self.assertIn('/challenges.cloudflare.com/turnstile.js', self.paths())
         self.assertIn('/captcha/widget.png', self.paths())
         self.assertEqual(session.stat().st_mode & 0o777, 0o600)
+
+    def test_interactive_preserves_explicit_source_ua(self):
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        arrived = threading.Event()
+        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<form action="/verify" method="get">'
+                   '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                   '<button type="submit">Go</button></form></body></html>')
+        class ExplicitUaHandler(Pages):
+            def do_GET(self):
+                self.server.seen.append((self.path, self.headers))
+                cookie = self.headers.get('Cookie', '')
+                ua = self.headers.get('User-Agent', '')
+                if self.path == '/start':
+                    if 'clearance=PRIVATE123' in cookie and ua == edg_ua:
+                        body = '<a href="/book">ExplicitUaOk</a>'
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body.encode())))
+                        self.end_headers()
+                        self.wfile.write(body.encode())
+                        return
+                    if ua == edg_ua:
+                        arrived.set()
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(captcha.encode())))
+                    self.end_headers()
+                    self.wfile.write(captcha.encode())
+                    return
+                if self.path.startswith('/verify') and 'code=SOLVE' in self.path:
+                    self.send_response(302)
+                    self.send_header('Set-Cookie', 'clearance=PRIVATE123; HttpOnly; Path=/')
+                    self.send_header('Location', '/start')
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+        self.server.RequestHandlerClass = ExplicitUaHandler
+        self.source['header'] = json.dumps({'Referer': self.url + '/', 'User-Agent': edg_ua, 'Cookie': ''})
+        session = self.root / 'explicit-ua.session.json'
+        def human():
+            if arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=human, daemon=True)
+        t.start()
+        doc1 = self.search('--interactive-browser', '--session-state', session, '--timeout-ms', '20000')
+        t.join(timeout=5)
+        self.assertEqual(doc1['data']['search'][0]['name'], 'ExplicitUaOk')
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
+        self.env.pop('LEGADO_TEST_DESKTOP_DISPLAY', None)
+        self.server.seen.clear()
+        doc2 = self.search('--session-state', session)
+        self.assertEqual(doc2['data']['search'][0]['name'], 'ExplicitUaOk')
+        self.assertEqual(self.server.seen[0][1].get('User-Agent'), edg_ua)
+        self.assertIn('clearance=PRIVATE123', self.server.seen[0][1].get('Cookie', ''))
