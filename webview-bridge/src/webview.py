@@ -494,17 +494,23 @@ class WebView:
             apply_emulation(self.cdp, self.emulation, target_type=ttype, session_id=sid, async_send=True)
         if ttype in ('iframe', 'page'):
             self._send_child(sid, 'Target.setAutoAttach', autoAttach=True,
-                             waitForDebuggerOnStart=False, flatten=True)
+                             waitForDebuggerOnStart=True, flatten=True)
         if params.get('waitingForDebugger'):
             self._send_child(sid, 'Runtime.runIfWaitingForDebugger')
 
+    def _on_target_event(self, message):
+        method = message.get('method')
+        if method == 'Target.attachedToTarget':
+            self._attach_child(message.get('params') or {})
+            return True
+        if method == 'Target.detachedFromTarget':
+            self.child_sessions.discard((message.get('params') or {}).get('sessionId'))
+            return True
+        return False
+
     def handle(self, message):
         method, p = message.get('method'), message.get('params', {})
-        if method == 'Target.attachedToTarget':
-            self._attach_child(p)
-            return False
-        if method == 'Target.detachedFromTarget':
-            self.child_sessions.discard(p.get('sessionId'))
+        if self._on_target_event(message):
             return False
         msg_sid = message.get('sessionId')
         main_sid = getattr(self.cdp, 'session', None)
@@ -605,44 +611,55 @@ class WebView:
             cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
         cdp.call('Page.setLifecycleEventsEnabled', enabled=True)
         self.frame = cdp.call('Page.getFrameTree')['frameTree']['frame']['id']
+        prev_on_event = getattr(cdp, 'on_event', None)
+        has_on_event = False
         try:
-            cdp.call('Target.setAutoAttach', autoAttach=True, waitForDebuggerOnStart=False, flatten=True)
-        except RuntimeError:
+            cdp.on_event = self._on_target_event
+            has_on_event = True
+        except AttributeError:
             pass
-        if self.use_fetch:
-            cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
-        nav = {'url': self.url}
-        if not self.use_fetch and self.headers.get('referer'):
-            nav['referrer'] = self.headers['referer']
-        self.navigation = cdp.send('Page.navigate', **nav)
-        while True:
-            if self.deadline is not None:
-                remaining = self.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError()
-                wait = remaining if self.due is None else min(remaining, max(0, self.due - time.monotonic()))
-            else:
-                wait = 0.5 if self.due is None else min(0.5, max(0, self.due - time.monotonic()))
-            message = cdp.event(wait)
-            if message is None:
-                if self.deadline is not None and time.monotonic() >= self.deadline:
-                    raise TimeoutError()
-                if self.deadline is None and self.due is None:
-                    if hasattr(cdp, 'is_alive') and not cdp.is_alive():
-                        raise Stop('CHALLENGE_REQUIRED', 'window_closed')
-                    finished = False
-                elif self.due is not None and time.monotonic() < self.due:
-                    finished = False
+        try:
+            try:
+                cdp.call('Target.setAutoAttach', autoAttach=True, waitForDebuggerOnStart=True, flatten=True)
+            except RuntimeError:
+                pass
+            if self.use_fetch:
+                cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
+            nav = {'url': self.url}
+            if not self.use_fetch and self.headers.get('referer'):
+                nav['referrer'] = self.headers['referer']
+            self.navigation = cdp.send('Page.navigate', **nav)
+            while True:
+                if self.deadline is not None:
+                    remaining = self.deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError()
+                    wait = remaining if self.due is None else min(remaining, max(0, self.due - time.monotonic()))
                 else:
-                    finished = self.evaluate()
-            else:
-                finished = self.handle(message)
-            if finished:
-                break
-        cookies = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]
-        self.result['cookies'] = cookies
-        if self.interactive:
-            has_cf = any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)
-            self.emit('verification_passed', url=self.result.get('finalUrl') or self.url,
-                      httpStatus=self.result.get('httpStatus'), title=self._last_title,
-                      cookieCount=len(cookies), hasCfClearance=has_cf)
+                    wait = 0.5 if self.due is None else min(0.5, max(0, self.due - time.monotonic()))
+                message = cdp.event(wait)
+                if message is None:
+                    if self.deadline is not None and time.monotonic() >= self.deadline:
+                        raise TimeoutError()
+                    if self.deadline is None and self.due is None:
+                        if hasattr(cdp, 'is_alive') and not cdp.is_alive():
+                            raise Stop('CHALLENGE_REQUIRED', 'window_closed')
+                        finished = False
+                    elif self.due is not None and time.monotonic() < self.due:
+                        finished = False
+                    else:
+                        finished = self.evaluate()
+                else:
+                    finished = self.handle(message)
+                if finished:
+                    break
+            cookies = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]
+            self.result['cookies'] = cookies
+            if self.interactive:
+                has_cf = any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)
+                self.emit('verification_passed', url=self.result.get('finalUrl') or self.url,
+                          httpStatus=self.result.get('httpStatus'), title=self._last_title,
+                          cookieCount=len(cookies), hasCfClearance=has_cf)
+        finally:
+            if has_on_event:
+                cdp.on_event = prev_on_event

@@ -599,7 +599,7 @@ p.communicate(sys.stdin.buffer.readline())
         env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
         edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
                   'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
-        oopif_data = {'headers': None, 'probe': None}
+        oopif_data = {'headers_list': [], 'probe': None}
         probe_ready = threading.Event()
 
         class OopifHandler(BaseHTTPRequestHandler):
@@ -617,8 +617,19 @@ p.communicate(sys.stdin.buffer.readline())
                     self.end_headers()
                     self.wfile.write(body.encode())
                 elif self.path == '/frame':
-                    oopif_data['headers'] = {k.lower(): v for k, v in self.headers.items()}
+                    oopif_data['headers_list'].append({k.lower(): v for k, v in self.headers.items()})
                     body = '''<!doctype html><html><body><script>
+                    const syncProbe = {
+                      ua: navigator.userAgent,
+                      platform: navigator.platform,
+                      touch: navigator.maxTouchPoints,
+                      lang: navigator.language,
+                      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                      webdriver: navigator.webdriver,
+                      mobile: navigator.userAgentData ? navigator.userAgentData.mobile : null,
+                      uadPlatform: navigator.userAgentData ? navigator.userAgentData.platform : null,
+                      brands: navigator.userAgentData ? navigator.userAgentData.brands : null,
+                    };
                     (async () => {
                       const hi = navigator.userAgentData
                         ? await navigator.userAgentData.getHighEntropyValues(
@@ -626,15 +637,7 @@ p.communicate(sys.stdin.buffer.readline())
                         : null;
                       await fetch('/report', {
                         method: 'POST',
-                        body: JSON.stringify({
-                          ua: navigator.userAgent,
-                          platform: navigator.platform,
-                          touch: navigator.maxTouchPoints,
-                          lang: navigator.language,
-                          tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                          webdriver: navigator.webdriver,
-                          hi,
-                        }),
+                        body: JSON.stringify({sync: syncProbe, hi}),
                       });
                     })();
                     </script></body></html>'''
@@ -674,25 +677,29 @@ p.communicate(sys.stdin.buffer.readline())
         )
         self.assertTrue(probe_ready.wait(5), 'cross-site OOPIF probe did not arrive')
         self.assertEqual(reply['effectiveUserAgent'], edg_ua)
-        hdrs = oopif_data['headers']
+        self.assertTrue(oopif_data['headers_list'], 'no OOPIF HTTP request observed')
+        hdrs = oopif_data['headers_list'][0]
         self.assertEqual(hdrs.get('user-agent'), edg_ua)
         self.assertEqual(hdrs.get('sec-ch-ua-platform'), '"Android"')
         self.assertEqual(hdrs.get('sec-ch-ua-mobile'), '?1')
         self.assertIn('Microsoft Edge', hdrs.get('sec-ch-ua', ''))
         self.assertNotIn(';q=0.9;q=0.9', hdrs.get('accept-language', ''))
         probe = oopif_data['probe']
-        self.assertEqual(probe['ua'], edg_ua)
-        self.assertEqual(probe['platform'], 'Linux armv8l')
-        self.assertEqual(probe['touch'], 5)
-        self.assertEqual(probe['lang'], 'zh-CN')
-        self.assertEqual(probe['tz'], 'Asia/Shanghai')
-        self.assertIs(probe['webdriver'], False)
+        sync = probe['sync']
+        self.assertEqual(sync['ua'], edg_ua)
+        self.assertEqual(sync['platform'], 'Linux armv8l')
+        self.assertEqual(sync['touch'], 5)
+        self.assertEqual(sync['lang'], 'zh-CN')
+        self.assertEqual(sync['tz'], 'Asia/Shanghai')
+        self.assertIs(sync['webdriver'], False)
+        self.assertIs(sync['mobile'], True)
+        self.assertEqual(sync['uadPlatform'], 'Android')
+        self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, sync['brands'])
         hi = probe['hi']
         self.assertEqual(hi['platform'], 'Android')
         self.assertEqual(hi['platformVersion'], '10.0.0')
         self.assertIs(hi['mobile'], True)
         self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, hi['brands'])
-
 
 
 class CrossPlatformCompat(unittest.TestCase):
@@ -1240,13 +1247,13 @@ class CrossPlatformCompat(unittest.TestCase):
         headers = webview.configure(cdp, req, resp, '146.0.7680.178')
         cdp.events = [
             {'method': 'Target.attachedToTarget', 'sessionId': 'main-s',
-             'params': {'sessionId': 'oopif-1', 'waitingForDebugger': False,
+             'params': {'sessionId': 'oopif-1', 'waitingForDebugger': True,
                         'targetInfo': {'targetId': 't-if1', 'type': 'iframe', 'url': 'https://challenges.cloudflare.com/turnstile'}}},
             {'method': 'Target.attachedToTarget', 'sessionId': 'oopif-1',
-             'params': {'sessionId': 'oopif-2', 'waitingForDebugger': False,
+             'params': {'sessionId': 'oopif-2', 'waitingForDebugger': True,
                         'targetInfo': {'targetId': 't-if2', 'type': 'iframe', 'url': 'https://challenges.cloudflare.com/inner'}}},
             {'method': 'Target.attachedToTarget', 'sessionId': 'oopif-2',
-             'params': {'sessionId': 'worker-1', 'waitingForDebugger': False,
+             'params': {'sessionId': 'worker-1', 'waitingForDebugger': True,
                         'targetInfo': {'targetId': 't-w1', 'type': 'worker', 'url': 'https://challenges.cloudflare.com/pow.js'}}},
             {'method': 'Inspector.detached', 'sessionId': 'oopif-1', 'params': {'reason': 'target_closed'}},
             {'method': 'Target.detachedFromTarget', 'sessionId': 'main-s', 'params': {'sessionId': 'oopif-1'}},
@@ -1260,11 +1267,12 @@ class CrossPlatformCompat(unittest.TestCase):
         wv = webview.WebView(cdp, req, resp, headers, deadline=time.monotonic() + 10)
         wv.load()
 
-        # Main session enabled Target.setAutoAttach(flatten=True, waitForDebuggerOnStart=False)
+        # Main session enabled Target.setAutoAttach(flatten=True, waitForDebuggerOnStart=True)
         self.assertIn(('call', None, 'Target.setAutoAttach',
-                       {'autoAttach': True, 'waitForDebuggerOnStart': False, 'flatten': True}), recorded)
-        # Both OOPIFs received matching Emulation overrides + recursive Target.setAutoAttach, no DeviceMetrics
+                       {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True}), recorded)
+        # Both OOPIFs received matching Emulation overrides + recursive Target.setAutoAttach BEFORE resume
         for sid in ('oopif-1', 'oopif-2'):
+            sid_seq = [m for kind, s, m, _ in recorded if kind == 'send' and s == sid]
             sid_calls = {m: p for kind, s, m, p in recorded if kind == 'send' and s == sid}
             self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['userAgent'], edg_ua)
             self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['platform'], 'Linux armv8l')
@@ -1274,22 +1282,26 @@ class CrossPlatformCompat(unittest.TestCase):
             self.assertEqual(sid_calls['Emulation.setTimezoneOverride'], {'timezoneId': 'Asia/Shanghai'})
             self.assertEqual(sid_calls['Emulation.setLocaleOverride'], {'locale': 'zh-CN'})
             self.assertEqual(sid_calls['Target.setAutoAttach'],
-                             {'autoAttach': True, 'waitForDebuggerOnStart': False, 'flatten': True})
+                             {'autoAttach': True, 'waitForDebuggerOnStart': True, 'flatten': True})
             self.assertNotIn('Emulation.setDeviceMetricsOverride', sid_calls)
-        # Worker received UA + timezone overrides, without page-only calls
+            self.assertEqual(sid_seq[-1], 'Runtime.runIfWaitingForDebugger')
+        # Worker received UA + timezone overrides BEFORE resume, without page-only calls
+        w_seq = [m for kind, s, m, _ in recorded if kind == 'send' and s == 'worker-1']
         w_calls = {m: p for kind, s, m, p in recorded if kind == 'send' and s == 'worker-1'}
         self.assertEqual(w_calls['Emulation.setUserAgentOverride']['userAgent'], edg_ua)
         self.assertEqual(w_calls['Emulation.setTimezoneOverride'], {'timezoneId': 'Asia/Shanghai'})
         self.assertNotIn('Emulation.setDeviceMetricsOverride', w_calls)
         self.assertNotIn('Emulation.setTouchEmulationEnabled', w_calls)
-        # Zero Runtime.* calls in live interactive mode
-        self.assertFalse(any(m.startswith('Runtime.') for _, _, m, _ in recorded))
+        self.assertEqual(w_seq[-1], 'Runtime.runIfWaitingForDebugger')
+        # Zero Runtime.enable / Runtime.evaluate calls in live interactive mode
+        self.assertFalse(any(m in ('Runtime.enable', 'Runtime.evaluate') for _, _, m, _ in recorded))
         # Main session Inspector.detached still aborts with window_closed
         with self.assertRaises(Stop) as ctx:
             wv.handle({'method': 'Inspector.detached', 'sessionId': 'main-s', 'params': {}})
         self.assertEqual(ctx.exception.signals, ['window_closed'])
 
-        # 5. Browser.send routes explicit session_id while keeping Browser.* unscoped.
+        # 5. Browser.send routes explicit session_id and Browser.call dispatches Target.attachedToTarget immediately.
+        from collections import deque
         sent_payloads = []
         class CapWs:
             def send_text(self, text):
@@ -1298,11 +1310,32 @@ class CrossPlatformCompat(unittest.TestCase):
         b.sequence = 0
         b.session = 'main-s'
         b.ws = CapWs()
+        b.pending = deque()
+        b.on_event = None
         b.send('Emulation.setUserAgentOverride', session_id='oopif-1', userAgent=edg_ua)
         b.send('Page.enable')
         b.send('Browser.close', session_id='oopif-1')
         self.assertEqual(sent_payloads[0]['sessionId'], 'oopif-1')
         self.assertEqual(sent_payloads[1]['sessionId'], 'main-s')
         self.assertNotIn('sessionId', sent_payloads[2])
+
+        # Simulate Target.attachedToTarget arriving mid-Browser.call(DOM.getDocument) without deadlocking.
+        sent_payloads.clear()
+        wv_hook = webview.WebView(b, req, dict(resp), headers, emulation=wv.emulation)
+        b.on_event = wv_hook._on_target_event
+        incoming = [
+            {'method': 'Target.attachedToTarget', 'sessionId': 'main-s',
+             'params': {'sessionId': 'oopif-mid', 'waitingForDebugger': True,
+                        'targetInfo': {'targetId': 't-mid', 'type': 'iframe', 'url': 'https://challenges.cloudflare.com/'}}},
+            {'id': 4, 'result': {'root': {'nodeId': 99}}},
+        ]
+        b._read = lambda timeout=None: incoming.pop(0)
+        doc_res = b.call('DOM.getDocument', depth=0)
+        self.assertEqual(doc_res['root']['nodeId'], 99)
+        self.assertEqual(len(b.pending), 0)
+        mid_methods = [p['method'] for p in sent_payloads if p.get('sessionId') == 'oopif-mid']
+        self.assertIn('Emulation.setUserAgentOverride', mid_methods)
+        self.assertIn('Target.setAutoAttach', mid_methods)
+        self.assertEqual(mid_methods[-1], 'Runtime.runIfWaitingForDebugger')
 if __name__ == '__main__':
     unittest.main(verbosity=2)

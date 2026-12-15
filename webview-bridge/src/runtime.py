@@ -460,6 +460,7 @@ class Browser:
         self.ws = None
         self.buffer = bytearray()
         self.pending = deque()
+        self.on_event = None
         self.profile_dir = tempfile.mkdtemp(prefix='legado-wv-')
         try:
             os.chmod(self.profile_dir, 0o700)
@@ -663,6 +664,9 @@ class Browser:
                 if 'error' in message:
                     raise RuntimeError(method)
                 return message['result']
+            cb = getattr(self, 'on_event', None)
+            if cb is not None and cb(message):
+                continue
             self.pending.append(message)
 
     def event(self, timeout):
