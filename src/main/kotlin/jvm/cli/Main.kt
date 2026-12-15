@@ -139,6 +139,12 @@ private class Run(val argv: Array<String>) {
         if (opts.has("only-field") && executed.all { (it["steps"] as List<*>).isEmpty() }) throw Stop("FIELD_NOT_FOUND",2)
         Session.save()
     }
+    private fun remoteDebug() {
+        val path = opts.paths.first()
+        src = select(expand(parse(path), path.toString())).single()
+        if (src.name.isBlank() || src.url.isBlank()) throw Stop("INVALID_SOURCE", 3)
+        RemoteWeb.debug(opts, src, data, executed)
+    }
     fun run(stdout: java.io.PrintStream): Int {
         var exit = 0
         try {
@@ -146,7 +152,11 @@ private class Run(val argv: Array<String>) {
             report["mode"] = opts.mode
             val budget = Budget(opts)
             report["budget"] = budget.counts
-            if (opts.static) static() else runBlocking { dynamic(budget) }
+            when {
+                opts.static -> static()
+                opts.remoteDebug -> remoteDebug()
+                else -> runBlocking { dynamic(budget) }
+            }
         } catch (t: Throwable) {
             val stage = Hooks.current
             val stop = Guard.failure ?: t as? Stop ?: when (t) {
@@ -186,6 +196,7 @@ fun main(args: Array<String>) {
               search --query TEXT | info --book-url URL | toc --toc-url URL
               content --chapter-url URL | explore [--explore-index N | --explore-url URL]
               run --query TEXT [--skip-explore]      First book and chapter, then discovery unless skipped
+              remote-debug --legado-web URL --query TEXT [--ws-port N] [--timeout-ms N] [--keep-saved]
             Select one: --source-index N | --source-url URL | --source-name NAME
             Execution: --fixture FILE_OR_DIR | --live (explicit permission required)
             Replay: --only-field GROUP.FIELD | --break-at STAGE.FIELD|stepN

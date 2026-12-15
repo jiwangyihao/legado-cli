@@ -1,19 +1,28 @@
 
 # SPDX-License-Identifier: GPL-3.0-only
 """Disposable browser launcher without bwrap. CDP travels over pipes, never a listening port."""
+import base64
 import ctypes
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 from collections import deque
 
+
+def _is_windows():
+    return os.name == 'nt' or sys.platform == 'win32'
 
 class ParentGone(BaseException):
     pass
@@ -56,9 +65,11 @@ def _x11_desktop(display, allow_xauth=True):
 
 
 def detect_desktop():
+    if os.environ.get('LEGADO_TEST_NO_DESKTOP') == '1':
+        return None
     if sys.platform == 'darwin':
         return dict(kind='darwin', display='aqua')
-    if os.name == 'nt':
+    if _is_windows():
         return dict(kind='windows', display='desktop')
     wayland = (os.environ.get('WAYLAND_DISPLAY') or '').strip()
     if wayland:
@@ -86,7 +97,11 @@ def _browser_candidates():
             '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
         ):
             yield Path(p)
-    elif os.name == 'nt':
+    elif _is_windows():
+        for name in ('chrome.exe', 'msedge.exe', 'chromium.exe'):
+            found = shutil.which(name)
+            if found:
+                yield Path(found)
         roots = [os.environ.get(k) for k in ('PROGRAMFILES', 'PROGRAMFILES(X86)', 'LOCALAPPDATA')]
         rels = (
             'Google/Chrome/Application/chrome.exe',
@@ -107,17 +122,22 @@ def _browser_candidates():
                   '/usr/bin/chromium-browser', '/usr/bin/microsoft-edge', '/opt/google/chrome/chrome',
                   '/snap/bin/chromium'):
             yield Path(p)
-    cache = Path(os.environ.get('PLAYWRIGHT_BROWSERS_PATH', Path.home() / '.cache/ms-playwright'))
-    if cache.is_dir():
-        patterns = ('chromium-*/chrome-linux64/chrome', 'chromium-*/chrome-linux/chrome',
-                    'chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium',
-                    'chromium-*/chrome-win*/chrome.exe')
-        hits = []
-        for pat in patterns:
-            hits.extend(glob.glob(str(cache / pat)))
-        for hit in sorted(hits, reverse=True):
-            yield Path(hit)
-
+    cache_dirs = []
+    if os.environ.get('PLAYWRIGHT_BROWSERS_PATH'):
+        cache_dirs.append(Path(os.environ['PLAYWRIGHT_BROWSERS_PATH']))
+    if _is_windows() and os.environ.get('LOCALAPPDATA'):
+        cache_dirs.append(Path(os.environ['LOCALAPPDATA']) / 'ms-playwright')
+    cache_dirs.append(Path.home() / '.cache/ms-playwright')
+    patterns = ('chromium-*/chrome-linux64/chrome', 'chromium-*/chrome-linux/chrome',
+                'chromium-*/chrome-mac*/Chromium.app/Contents/MacOS/Chromium',
+                'chromium-*/chrome-win*/chrome.exe')
+    hits = []
+    for cache in cache_dirs:
+        if cache.is_dir():
+            for pat in patterns:
+                hits.extend(glob.glob(str(cache / pat)))
+    for hit in sorted(set(hits), reverse=True):
+        yield Path(hit)
 
 def find_browser():
     for cand in _browser_candidates():
@@ -138,8 +158,7 @@ def prepare(parent):
         raise ValueError('full Chromium required')
     if sys.platform.startswith('linux'):
         os.chdir('/')
-        if os.geteuid() == 0:
-            # Drop root so the browser never runs with uid 0. If the binary lives under
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
             # a private root directory (e.g. Playwright cache), expose only its directory
             # read-only inside a private mount namespace (no bwrap required).
             dist = binary.parent
@@ -162,20 +181,39 @@ def prepare(parent):
         signal.signal(signal.SIGALRM, _timeout)
     _prctl(36, 1)  # PR_SET_CHILD_SUBREAPER: wait for helper children too.
     _prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG is reset by setuid, so arm it last.
-    if os.name != 'nt' and (os.getppid() != parent or parent == 1):
+    if not _is_windows() and (os.getppid() != parent or parent == 1):
         raise ParentGone
     return binary, desktop
 
 
+def _windows_env(profile_dir):
+    keep = ('SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATH', 'PATHEXT', 'PROGRAMFILES', 'PROGRAMFILES(X86)',
+            'COMMONPROGRAMFILES', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH',
+            'TEMP', 'TMP', 'OS', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'SESSIONNAME')
+    env = {k: os.environ[k] for k in keep if k in os.environ}
+    env.setdefault('PATH', os.environ.get('PATH', ''))
+    env['HOME'] = profile_dir
+    return env
+
+
 def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
+    use_ws = _is_windows()
     chrome = [
-        str(binary), '--remote-debugging-pipe', f'--user-data-dir={profile_dir}',
+        str(binary), '--remote-debugging-port=0' if use_ws else '--remote-debugging-pipe',
+        f'--user-data-dir={profile_dir}',
         '--no-first-run', '--no-default-browser-check', '--disable-extensions',
         '--disable-background-networking', '--disable-component-update', '--disable-sync',
         '--disable-dev-shm-usage', '--disable-gpu',
     ]
     if no_sandbox:
         chrome.append('--no-sandbox')
+    if use_ws:
+        if desktop is not None:
+            chrome.append('--window-size=460,960')
+        else:
+            chrome.append('--enable-automation')
+        chrome.append('about:blank')
+        return chrome, _windows_env(profile_dir), False
     env = {'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'LANG': 'C.UTF-8', 'HOME': profile_dir}
     if sys.platform.startswith('linux'):
         if desktop is None:
@@ -211,26 +249,191 @@ def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
     return cmd, env, False
 
 
+class _LocalCdpWebSocket:
+    """Minimal RFC 6455 client over 127.0.0.1 for Windows --remote-debugging-port=0."""
+
+    GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+    def __init__(self, port, path, timeout=10.0):
+        self.sock = socket.create_connection(('127.0.0.1', int(port)), timeout=timeout)
+        self.rx = bytearray()
+        key = base64.b64encode(os.urandom(16)).decode('ascii')
+        req = (
+            f'GET {path} HTTP/1.1\r\n'
+            f'Host: 127.0.0.1:{port}\r\n'
+            'Upgrade: websocket\r\n'
+            'Connection: Upgrade\r\n'
+            f'Sec-WebSocket-Key: {key}\r\n'
+            'Sec-WebSocket-Version: 13\r\n\r\n'
+        ).encode('ascii')
+        self.sock.sendall(req)
+        buf = bytearray()
+        while b'\r\n\r\n' not in buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError('CDP')
+            buf.extend(chunk)
+        head, rest = bytes(buf).split(b'\r\n\r\n', 1)
+        self.rx.extend(rest)
+        lines = head.decode('latin1').split('\r\n')
+        if not lines or ' 101 ' not in lines[0]:
+            raise RuntimeError('CDP handshake')
+        hdrs = {k.lower().strip(): v.strip() for ln in lines[1:] if ':' in ln for k, v in [ln.split(':', 1)]}
+        expected = base64.b64encode(hashlib.sha1((key + self.GUID).encode('ascii')).digest()).decode('ascii')
+        if hdrs.get('sec-websocket-accept') != expected:
+            raise RuntimeError('CDP handshake')
+        self.sock.settimeout(timeout)
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if n < 126:
+            header.append(0x80 | n)
+        elif n < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack('!H', n))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack('!Q', n))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        self.sock.settimeout(10.0)
+        self.sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text):
+        self._send_frame(0x1, text.encode('utf-8'))
+
+    def _fill(self, timeout, deadline):
+        wait = timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError()
+            wait = rem if wait is None else min(wait, rem)
+        self.sock.settimeout(wait)
+        try:
+            chunk = self.sock.recv(65536)
+        except (TimeoutError, BlockingIOError):
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError()
+            return False
+        if not chunk:
+            raise EOFError('CDP')
+        self.rx.extend(chunk)
+        return True
+
+    def _pop_frame(self):
+        if len(self.rx) < 2:
+            return None
+        b0, b1 = self.rx[0], self.rx[1]
+        fin = bool(b0 & 0x80)
+        opcode = b0 & 0x0F
+        masked = bool(b1 & 0x80)
+        length = b1 & 0x7F
+        pos = 2
+        if length == 126:
+            if len(self.rx) < pos + 2:
+                return None
+            length = struct.unpack('!H', self.rx[pos:pos + 2])[0]
+            pos += 2
+        elif length == 127:
+            if len(self.rx) < pos + 8:
+                return None
+            length = struct.unpack('!Q', self.rx[pos:pos + 8])[0]
+            pos += 8
+        mask = None
+        if masked:
+            if len(self.rx) < pos + 4:
+                return None
+            mask = bytes(self.rx[pos:pos + 4])
+            pos += 4
+        if len(self.rx) < pos + length:
+            return None
+        payload = bytes(self.rx[pos:pos + length])
+        del self.rx[:pos + length]
+        if mask:
+            payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+        return fin, opcode, payload
+
+    def recv_text(self, timeout=None, deadline=None):
+        fragments = []
+        while True:
+            frame = self._pop_frame()
+            if frame is None:
+                if not self._fill(timeout, deadline):
+                    return None
+                continue
+            fin, opcode, payload = frame
+            if opcode == 0x8:
+                raise EOFError('CDP')
+            if opcode == 0x9:
+                self._send_frame(0xA, payload)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode in (0x1, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b''.join(fragments).decode('utf-8')
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class Browser:
     def __init__(self, binary, desktop=None, allow_no_sandbox=False):
-        if allow_no_sandbox and os.name != 'nt' and os.geteuid() == 0:
+        if allow_no_sandbox and not _is_windows() and hasattr(os, 'geteuid') and os.geteuid() == 0:
             raise SandboxRequired('refusing --no-sandbox as root')
         self.sequence = 0
         self.session = None
         self.target_id = None
         self.desktop = desktop
         self.no_sandbox = bool(allow_no_sandbox)
+        self.deadline = None
+        self.ws = None
         self.buffer = bytearray()
         self.pending = deque()
         self.profile_dir = tempfile.mkdtemp(prefix='legado-wv-')
-        os.chmod(self.profile_dir, 0o700)
+        try:
+            os.chmod(self.profile_dir, 0o700)
+        except OSError:
+            pass
         self.stderr_path = os.path.join(self.profile_dir, 'stderr.log')
         self._stderr_file = open(self.stderr_path, 'wb')
         cmd, env, self.is_linux = _launch_spec(binary, self.profile_dir, desktop=desktop, no_sandbox=self.no_sandbox)
-        self.proc = subprocess.Popen(cmd, start_new_session=True, env=env,
-                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=self._stderr_file, bufsize=0)
-
+        self.use_ws = _is_windows()
+        if self.use_ws:
+            flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+            self.proc = subprocess.Popen(cmd, creationflags=flags, env=env,
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=self._stderr_file)
+        else:
+            self.proc = subprocess.Popen(cmd, start_new_session=True, env=env,
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=self._stderr_file, bufsize=0)
+    def _wait_ws_endpoint(self):
+        active_port = Path(self.profile_dir) / 'DevToolsActivePort'
+        limit = self.deadline if self.deadline is not None else (time.monotonic() + 15.0)
+        while time.monotonic() < limit:
+            if active_port.is_file():
+                lines = [ln.strip() for ln in active_port.read_text(errors='replace').splitlines() if ln.strip()]
+                if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith('/'):
+                    return int(lines[0]), lines[1]
+            try:
+                text = Path(self.stderr_path).read_text(errors='replace')
+                m = re.search(r'DevTools listening on ws://127\.0\.0\.1:(\d+)(/devtools/\S+)', text)
+                if m:
+                    return int(m.group(1)), m.group(2)
+            except OSError:
+                pass
+            if self.proc.poll() is not None:
+                raise EOFError('CDP')
+            time.sleep(0.05)
+        raise TimeoutError()
     def _check_sandbox_failure(self):
         if self.no_sandbox or not self.is_linux:
             return
@@ -250,11 +453,17 @@ class Browser:
 
     def start(self, diagnostics):
         try:
-            display = self.proc.stdout.readline(64).decode().strip()
-            wayland = self.desktop is not None and self.desktop['kind'] == 'wayland'
-            if not display or (self.is_linux and not wayland and not display.startswith(':')):
-                self._check_sandbox_failure()
-                raise RuntimeError('display')
+            if self.use_ws:
+                port, ws_path = self._wait_ws_endpoint()
+                rem = max(0.5, (self.deadline - time.monotonic()) if self.deadline is not None else 10.0)
+                self.ws = _LocalCdpWebSocket(port, ws_path, timeout=rem)
+                display = 'desktop'
+            else:
+                display = self.proc.stdout.readline(64).decode().strip()
+                wayland = self.desktop is not None and self.desktop['kind'] == 'wayland'
+                if not display or (self.is_linux and not wayland and not display.startswith(':')):
+                    self._check_sandbox_failure()
+                    raise RuntimeError('display')
             diagnostics['display'] = display
             version = self.call('Browser.getVersion')
         except EOFError:
@@ -289,25 +498,39 @@ class Browser:
         data = {'id': self.sequence, 'method': method, 'params': params}
         if self.session and not method.startswith('Browser.'):
             data['sessionId'] = self.session
-        packet = memoryview(json.dumps(data, ensure_ascii=False).encode() + b'\0')
+        text = json.dumps(data, ensure_ascii=False)
+        if self.ws is not None:
+            self.ws.send_text(text)
+            return self.sequence
+        packet = memoryview(text.encode() + b'\0')
         while packet:
             packet = packet[self.proc.stdin.write(packet):]
         return self.sequence
 
     def _read(self, timeout=None):
+        if self.ws is not None:
+            raw = self.ws.recv_text(timeout=timeout, deadline=self.deadline)
+            return None if raw is None else json.loads(raw)
         while True:
             end = self.buffer.find(0)
             if end >= 0:
                 message = json.loads(self.buffer[:end])
                 del self.buffer[:end + 1]
                 return message
-            if not select.select([self.proc.stdout], [], [], timeout)[0]:
+            wait = timeout
+            if self.deadline is not None:
+                rem = self.deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError()
+                wait = rem if wait is None else min(wait, rem)
+            if not select.select([self.proc.stdout], [], [], wait)[0]:
+                if self.deadline is not None and time.monotonic() >= self.deadline:
+                    raise TimeoutError()
                 return None
             part = os.read(self.proc.stdout.fileno(), 65536)
             if not part:
                 raise EOFError('CDP')
             self.buffer.extend(part)
-
     def call(self, method, **params):
         seq = self.send(method, **params)
         while True:
@@ -322,26 +545,44 @@ class Browser:
         return self.pending.popleft() if self.pending else self._read(timeout)
 
     def close(self):
-        if hasattr(signal, 'setitimer'):
+        if hasattr(signal, 'setitimer') and hasattr(signal, 'ITIMER_REAL'):
             signal.setitimer(signal.ITIMER_REAL, 0)
         if hasattr(signal, 'SIGTERM'):
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if hasattr(signal, 'SIGINT'):
             signal.signal(signal.SIGINT, signal.SIG_IGN)
-        try:
-            os.killpg(self.proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        if self.ws is not None:
+            self.ws.close()
+            self.ws = None
+        if _is_windows() or not hasattr(os, 'killpg') or not hasattr(signal, 'SIGKILL'):
+            if self.proc.poll() is None:
+                try:
+                    subprocess.run(['taskkill', '/F', '/T', '/PID', str(self.proc.pid)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=5)
+                except (OSError, subprocess.SubprocessError):
+                    try:
+                        self.proc.terminate()
+                        self.proc.kill()
+                    except OSError:
+                        pass
+        else:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         for stream in (self.proc.stdin, self.proc.stdout, self._stderr_file):
+            if stream is None:
+                continue
             try:
                 stream.close()
             except OSError:
                 pass
         try:
-            self.proc.wait()
-        except OSError:
+            self.proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
             pass
-        if os.name != 'nt':
+        if not _is_windows():
             try:
                 while True:
                     os.waitpid(-1, 0)

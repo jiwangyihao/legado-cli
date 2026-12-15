@@ -47,7 +47,7 @@ legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explo
 
 ## 给 AI 哪些材料？
 
-提供书源 JSON、一本确认收录的书名、出错步骤和脱敏的页面样本。例如：「目录应有 80 章，实际只有第一页 20 章；这是前两页和末页的 HTML。」不要发送 Cookie、账号或密码。默认先离线测试；被动浏览器环境 JS 等待可在标准浏览器中自然通过，遇图片验证码或登录墙默认即停，桌面环境可显式加 `--interactive-browser --session-state` 人工完成后以 `0600` 复用会话。
+提供书源 JSON、一本确认收录的书名、出错步骤和脱敏的页面样本。例如：「目录应有 80 章，实际只有第一页 20 章；这是前两页和末页的 HTML。」不要发送 Cookie、账号或密码。桌面端默认先离线测试，被动浏览器等待可在标准浏览器中自然通过，遇图片验证码或登录墙可显式加 `--interactive-browser --session-state` 人工完成后以 `0600` 复用会话；Android（DSH Go）或可信局域网也可用 `legado-cli remote-debug <source.json> --legado-web http://127.0.0.1:1122 --query <书名>` 直连阅读 App Web 服务自动备份、串行四阶段调试并回滚（调完请关闭 Web 服务）。
 
 [书源编写与排错指南](skills/legado-cli/SKILL.md) · [开发指南：源码构建、浏览器、测试与安全](docs/DEVELOPMENT.md)
 

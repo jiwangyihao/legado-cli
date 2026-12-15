@@ -20,9 +20,9 @@ def configure(cdp, request, response, version):
     chrome = profile.get('chromeVersion') or version
     locale = profile.get('locale', 'zh-CN')
     headers = {k.lower(): v for k, v in (request.get('headers') or {}).items()}
-    ua = headers.get('user-agent', (
+    ua = (headers.get('user-agent') or '').strip() or (
         f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
-        f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36'))
+        f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36')
     mobile = profile.get('isMobile', True)
     brands = ['Chromium', 'Android WebView']
     major = chrome.split('.')[0]
@@ -344,9 +344,17 @@ class WebView:
         cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
         self.navigation = cdp.send('Page.navigate', url=self.url)
         while True:
-            wait = None if self.due is None else max(0, self.due - time.monotonic())
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError()
+            wait = remaining if self.due is None else min(remaining, max(0, self.due - time.monotonic()))
             message = cdp.event(wait)
-            finished = self.evaluate() if message is None else self.handle(message)
+            if message is None:
+                if time.monotonic() >= self.deadline:
+                    raise TimeoutError()
+                finished = self.evaluate()
+            else:
+                finished = self.handle(message)
             if finished:
                 break
         self.result['cookies'] = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]

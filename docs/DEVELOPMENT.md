@@ -41,9 +41,9 @@ scripts/package-release.sh v0.1.1
 Gradle compiles selected sources directly from the pinned submodule. Platform adapters supply storage, browser and Android-facing interfaces. Field tracing observes actual evaluations without rerunning scripts. Release tarballs include `NOTICE.txt` with GPL-3.0 §6(d) corresponding source instructions (`git clone --branch <tag> --recurse-submodules`, as GitHub's automatic source archives omit submodules). Keep builds and edits outside `upstream/legado`.
 ## 浏览器 / Optional browser
 
-WebView 桥接器直接自动发现系统已安装的完整 Chrome / Chromium / Edge（按 `LEGADO_CHROMIUM` → Linux/macOS/Windows 常见浏览器路径 → Playwright 缓存顺序），不再强制依赖 Bubblewrap（`bwrap`）。浏览器每次启动使用独立的 `0700` 临时 `--user-data-dir`（退出自动销毁）并保持浏览器内置沙箱开启；绝不以 `root` 静默加 `--no-sandbox` 处理外部网页，若受限容器/内核无法启动浏览器沙箱，只对浏览器能力返回 `BROWSER_SANDBOX_REQUIRED`（退出 6），纯离线与 HTTP CLI 不受影响。
+WebView 桥接器直接自动发现系统已安装的完整 Chrome / Chromium / Edge（按 `LEGADO_CHROMIUM` → Linux/macOS/Windows 常见浏览器路径 → Playwright 缓存顺序），不再强制依赖 Bubblewrap（`bwrap`）。Linux/macOS 通过 `--remote-debugging-pipe` 管道传输 CDP；Windows 直接启动系统浏览器（无 `/bin/sh`），改用 `--remote-debugging-port=0` 经 `DevToolsActivePort` 连接本机 `127.0.0.1` 纯标准库 WebSocket，以 `CREATE_NEW_PROCESS_GROUP` + `taskkill /F /T` 清理进程树，并支持 `LEGADO_PYTHON` 优先发现非 `WindowsApps` 空壳的 Python 3（同包附带 `webview-bridge/bin/legado-webview-bridge.cmd`）。所有平台统一按 `time.monotonic()` deadline 计时；浏览器使用独立 `0700`/私有临时 `--user-data-dir` 与内置沙箱，绝不以 `root` 静默加 `--no-sandbox`。
 
-The WebView bridge auto-discovers an installed full Chrome, Chromium or Edge binary (`LEGADO_CHROMIUM` first, then standard Linux/macOS/Windows locations, then Playwright cache) with no mandatory Bubblewrap (`bwrap`) dependency. Each run creates a disposable `0700` `--user-data-dir` (deleted on exit) and keeps the browser's built-in sandbox enabled. It never silently disables the sandbox as `root`; if the host kernel blocks the browser sandbox, only browser loads fail closed with `BROWSER_SANDBOX_REQUIRED` (exit 6) while offline/HTTP CLI commands remain unaffected.
+The WebView bridge auto-discovers an installed full Chrome, Chromium or Edge binary (`LEGADO_CHROMIUM` first, then standard Linux/macOS/Windows locations, then Playwright cache) with no mandatory Bubblewrap (`bwrap`) dependency. Linux/macOS use `--remote-debugging-pipe`; Windows launches the browser directly (no `/bin/sh`) via `--remote-debugging-port=0` and a stdlib loopback WebSocket using `DevToolsActivePort`, cleans up with `CREATE_NEW_PROCESS_GROUP` + `taskkill /F /T`, prefers `LEGADO_PYTHON` or a verified non-`WindowsApps` Python 3 binary (with `webview-bridge/bin/legado-webview-bridge.cmd` bundled), and enforces timeouts via monotonic deadlines across all OSes. Each run uses a disposable private `--user-data-dir` with the browser's built-in sandbox enabled.
 
 ```sh
 printf '%s\n' '{"op":"health","mode":"offline"}' | webview-bridge/bin/legado-webview-bridge
@@ -56,11 +56,24 @@ printf '%s\n' '{"op":"health","mode":"offline"}' | webview-bridge/bin/legado-web
 
 - **Passive JS wait (unified across `offline` and `--live`)**: passive environment pages (`_cf_chl_opt`, `Just a moment...`, `no-js`, `somework`) load naturally in a standard headed browser (using `Xvfb` on headless Linux for non-interactive runs) with every hop admitted against the shared budget; stuck pages abort with `CHALLENGE_REQUIRED` without running `webJs`.
 - **Explicit manual verification (`--interactive-browser` + `--session-state`)**: opt-in and mutually exclusive with `--no-cookies`. On interactive captchas/login walls or `java.startBrowserAwait(...)`, requires a real interactive desktop display (otherwise exits `6` with `NO_DESKTOP_DISPLAY`, never falling back to private `Xvfb`). Window close or timeout fails without modifying any existing `0600` session file; passing verification atomically persists `0600` cookies and effective UA for subsequent CLI runs. Headless loopback tests do not replace real desktop acceptance.
+## 同机阅读 App 调试 / Remote Legado Web Service (`--legado-web`)
+
+```sh
+legado-cli remote-debug source.json --legado-web http://127.0.0.1:1122 --query "已知书名" [--ws-port 1123] [--timeout-ms 30000] [--keep-saved]
+```
+
+- 探活 `GET /getBookSources`（宽容解析 NanoHTTPD `text/html` 中的 `ReturnData` JSON；空列表仍识别为在线）；
+- 先 `GET /getBookSource?url=...` 备份既有书源到私有 `0600` 临时文件，再 `POST /saveBookSource` 写入候选书源并核查 `isSuccess == true`；
+- 串行连接 `ws://<host>:<port+1>/bookSourceDebug` 发送 `{"tag": bookSourceUrl, "key": query}`，带客户端超时防止未知 `tag` 静默挂起，严格按四阶段日志（搜索/发现命中、详情、目录条数、非空正文）判绿，绝不凭 WS close code `1000` 误判成功；
+- `finally` 自动回滚（原有源走 `/saveBookSource` 恢复，新增源走 `/deleteBookSources` 清理；仅 `--keep-saved` 保留）。**安全红线**：阅读 App Web 服务无鉴权且监听通配地址，仅在可信局域网临时开启，调完即关。
+
+- Probes `GET /getBookSources` (leniently parsing `ReturnData` JSON from NanoHTTPD's `text/html` response; empty list still counts as online), backs up any existing source via `GET /getBookSource` into a private `0600` temp file before `POST /saveBookSource`, streams serialized `ws://<host>:<port+1>/bookSourceDebug` with client timeout and strict 4-stage log verification (never trusting WS close code `1000` alone), and automatically rolls back in `finally` unless `--keep-saved` is passed. Enable Legado Web Service only on a trusted LAN and disable it immediately after debugging.
+
 ## 安全与诊断 / Safety and diagnostics
 
 - 只执行可信规则。ClassShutter 和网络检查不是恶意脚本沙箱。`--live` 须单独授权；`--allow-high-risk` 只解除高风险源入口限制，不能解除挑战、登录墙、请求预算或限速。不要自动点击、刷新或绕过验证。
-- 默认间隔 1500 ms（下限 500）、请求 10 次、跳转 5 次、超时 15000 ms。实际采样应更保守。主请求、每次跳转、JS、浏览器资源共享预算。实网使用 `~/.local/state/legado-cli/locks` 中按主机哈希区分的跨进程锁；离线不访问此目录。
-- 默认进程内会话。显式 `--session-state` 按模式和源隔离，成功后原子替换 0600 明文文件。`--cred-file` 同样要求私有权限，接受 `headers` 和 `loginInfo` 字符串映射；另支持 `LEGADO_CLI_CRED_` 环境变量。不要把真实凭据写入书源、夹具、日志或版本库。
+- 默认间隔 1500 ms（下限 500）、请求 10 次、跳转 5 次、超时 15000 ms。实际采样应更保守。主请求、每次跳转、JS、浏览器资源共享预算。实网使用 `~/.local/state/legado-cli/locks`（Windows 为 `%LOCALAPPDATA%\legado-cli\locks`）中按主机哈希区分的跨进程锁；离线不访问此目录。
+- 默认进程内会话。显式 `--session-state` 按模式和源隔离，成功后原子替换私有明文文件（POSIX `0600` / Windows ACL 限属主）。书源 `header` 中的空 `"Cookie": ""` 占位键会被剥离并交由 `--session-state` 接管，真实非空内联 Cookie/Authorization 仍严格以 `INLINE_CREDENTIALS`（退出 `4`）拦截且零明文泄露。`--cred-file` 同样要求私有权限，接受 `headers` 和 `loginInfo` 字符串映射；另支持 `LEGADO_CLI_CRED_` 环境变量。不要把真实凭据写入书源、夹具、日志或版本库。
 - `--no-cookies` 不加载会话或凭据，移除敏感请求头，禁止回送 Cookie 和 WebView 加载，与 `--cred-file`、`--session-state` 冲突。它不能过滤恶意脚本自行编码的正文。
 
 Run only trusted rules. ClassShutter and transport checks are not a hostile-code sandbox. Require explicit permission for `--live`. `--allow-high-risk` only changes the source entry gate. Stop on login, verification or throttling. Never automate a challenge. The defaults are 1500 ms between requests (minimum 500), 10 requests, 5 redirects and 15000 ms timeout. Redirects, script calls and browser resources count against the same budget. Live requests use per-host cross-process locks; offline runs do not touch them.

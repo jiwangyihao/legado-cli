@@ -72,7 +72,61 @@ private class Admission(private val budget: Budget, private val js: Boolean, pri
     }
 }
 object Browser {
-    val executable = Path.of(System.getProperty("legado.home","."),"webview-bridge/bin/legado-webview-bridge").toAbsolutePath()
+    private val home = System.getProperty("legado.home", ".")
+    val executable = Path.of(home, "webview-bridge/bin/legado-webview-bridge").toAbsolutePath()
+    private val bridgeScript = Path.of(home, "webview-bridge/src/bridge.py").toAbsolutePath()
+    private val windowsBridgeCmd = Path.of(home, "webview-bridge/bin/legado-webview-bridge.cmd").toAbsolutePath()
+    private fun probePython(cand: Path): Boolean {
+        if (!Files.isRegularFile(cand)) return false
+        val args = if (cand.fileName.toString().equals("py.exe", true)) listOf(cand.toString(), "-3", "--version")
+            else listOf(cand.toString(), "--version")
+        return runCatching {
+            val proc = ProcessBuilder(args).redirectErrorStream(true).start()
+            val out = proc.inputStream.use { String(it.readNBytes(512)) }
+            proc.waitFor(3, TimeUnit.SECONDS) && proc.exitValue() == 0 && out.contains("Python 3", ignoreCase = true)
+        }.getOrDefault(false)
+    }
+    private val windowsPython: Path? by lazy {
+        if (!isWindows) return@lazy null
+        val envPy = System.getenv("LEGADO_PYTHON")?.trim()?.trim('"').orEmpty()
+        if (envPy.isNotEmpty()) {
+            val p = Path.of(envPy).toAbsolutePath()
+            if (Files.isRegularFile(p)) return@lazy p
+        }
+        val pathEnv = System.getenv("PATH")?.split(java.io.File.pathSeparatorChar).orEmpty()
+        val normalDirs = pathEnv.filter { it.isNotBlank() && !it.contains("WindowsApps", ignoreCase = true) }
+        val fallbackDirs = pathEnv.filter { it.isNotBlank() && it.contains("WindowsApps", ignoreCase = true) }
+        for (dirs in listOf(normalDirs, fallbackDirs)) {
+            for (name in listOf("python.exe", "python3.exe", "py.exe")) {
+                for (dir in dirs) {
+                    val cand = runCatching { Path.of(dir.trim('"'), name).toAbsolutePath() }.getOrNull() ?: continue
+                    if (probePython(cand)) return@lazy cand
+                }
+            }
+        }
+        null
+    }
+    fun prepare() { if (isWindows) windowsPython }
+    fun isAllowedExec(cmd: String): Boolean {
+        if (!isWindows) return cmd == executable.toString()
+        val py = windowsPython?.toString()
+        return (py != null && cmd.equals(py, ignoreCase = true)) || cmd.equals(windowsBridgeCmd.toString(), ignoreCase = true)
+    }
+    private fun bridgeCommand(): List<String> {
+        if (!isWindows) {
+            if (!Files.isExecutable(executable)) unsupported("webView")
+            return listOf(executable.toString())
+        }
+        if (!Files.isRegularFile(bridgeScript)) unsupported("webView")
+        val py = windowsPython
+        if (py != null) {
+            val args = if (py.fileName.toString().equals("py.exe", true)) listOf(py.toString(), "-3", "-EsB", bridgeScript.toString())
+                else listOf(py.toString(), "-EsB", bridgeScript.toString())
+            return args
+        }
+        if (Files.isRegularFile(windowsBridgeCmd)) return listOf(windowsBridgeCmd.toString())
+        unsupported("webView")
+    }
     private val budget get() = Transport.budget
     private val ua by lazy { call(row("op" to "getWebViewUA"),budget.timeout).str("effectiveUserAgent").ifBlank { unsupported("getWebViewUA") } }
     fun userAgent() = ua
@@ -83,6 +137,8 @@ object Browser {
         return num.isNotEmpty() && num.all(Char::isDigit) && Files.exists(Path.of("/tmp/.X11-unix/X$num"))
     }
     fun hasDesktopDisplay(): Boolean {
+        if (System.getenv("LEGADO_TEST_NO_DESKTOP") == "1") return false
+        if (isWindows || isMac) return true
         val wayland = System.getenv("WAYLAND_DISPLAY")?.trim().orEmpty()
         if (wayland.isNotEmpty()) {
             val sock = if (wayland.startsWith("/")) Path.of(wayland) else {
@@ -99,8 +155,8 @@ object Browser {
     }
     private fun invokeBridge(request: Row, timeout: Int): JsonObject {
         Guard.check()
-        if (!Files.isExecutable(executable)) unsupported("webView")
-        val process = ProcessBuilder(executable.toString()).apply {
+        val cmd = bridgeCommand()
+        val process = ProcessBuilder(cmd).apply {
             environment().keys.removeIf { it.startsWith("LEGADO_CLI_CRED_") }
             redirectError(ProcessBuilder.Redirect.DISCARD)
         }.start()
@@ -138,7 +194,7 @@ object Browser {
     private fun prepareHeaders(url: String, headerMap: Map<String, String>?): MutableMap<String, String> {
         val headers = headerMap.orEmpty().toMutableMap()
         headers.remove("CookieJar")
-        headers.entries.removeIf { it.key.equals("User-Agent",true) && it.value == io.legado.app.help.config.AppConfig.userAgent }
+        headers.entries.removeIf { it.key.equals("User-Agent",true) && (it.value.isBlank() || it.value == io.legado.app.help.config.AppConfig.userAgent) }
         if (url.toHttpUrlOrNull()?.origin() == Transport.origin) {
             Session.userAgent?.let { ua -> if (headers.keys.none { it.equals("User-Agent", true) }) headers["User-Agent"] = ua }
             headers.putAll(Session.headers)

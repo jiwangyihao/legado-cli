@@ -211,12 +211,22 @@ class Cli(Local):
         import shutil
         repo = CLI.parents[1]
         dist = repo / 'dist'
-        archive = dist / 'legado-cli-v0.1.1.tar.gz'
         sums = dist / 'SHA256SUMS.txt'
-        if not archive.exists() or not sums.exists():
+        archive = None
+        if sums.exists():
+            for line in sums.read_text().splitlines():
+                parts = line.split()
+                if len(parts) >= 2:
+                    cand = dist / parts[1].lstrip('*')
+                    if cand.exists():
+                        archive = cand
+                        break
+        if archive is None:
             subprocess.run([str(repo / 'scripts/package-release.sh'), 'v0.1.1'], cwd=repo, check=True,
                            capture_output=True, text=True, timeout=120)
-        payloads = {'/SHA256SUMS.txt': sums.read_bytes(), '/legado-cli-v0.1.1.tar.gz': archive.read_bytes()}
+            archive = dist / 'legado-cli-v0.1.1.tar.gz'
+        tag = archive.name.removeprefix('legado-cli-').removesuffix('.tar.gz')
+        payloads = {'/SHA256SUMS.txt': sums.read_bytes(), '/' + archive.name: archive.read_bytes()}
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
         import threading
         class ReleaseHandler(BaseHTTPRequestHandler):
@@ -249,9 +259,9 @@ class Cli(Local):
         self.assertFalse((install_dir / '.git').exists())
         self.assertTrue((install_dir / 'LICENSE').is_file())
         self.assertTrue((install_dir / 'bin/legado-cli.cmd').is_file())
+        self.assertTrue((install_dir / 'webview-bridge/bin/legado-webview-bridge.cmd').is_file())
         notice = (install_dir / 'NOTICE.txt').read_text()
-        self.assertIn('git clone --branch v0.1.1 --recurse-submodules', notice)
-        # Pure JRE 21 restricted PATH: java present, javac strictly absent
+        self.assertIn(f'git clone --branch {tag} --recurse-submodules', notice)
         real_java = shutil.which('java')
         if not real_java:
             for cand in Path('/usr/lib/jvm').glob('*/bin/java'):
@@ -278,7 +288,7 @@ class Cli(Local):
         self.assertTrue(report['ok'])
         self.assertEqual(report['data']['content']['text'].strip(), 'The river starts here.')
         # Tampered archive must fail SHA-256 verification and leave existing install untouched
-        payloads['/legado-cli-v0.1.1.tar.gz'] = payloads['/legado-cli-v0.1.1.tar.gz'][:-4] + b'XXXX'
+        payloads['/' + archive.name] = payloads['/' + archive.name][:-4] + b'XXXX'
         bad = subprocess.run(['sh', str(repo / 'install.sh')], cwd=empty_cwd, env=inst_env,
                              capture_output=True, text=True, timeout=30)
         self.assertNotEqual(bad.returncode, 0)
@@ -286,3 +296,267 @@ class Cli(Local):
                               capture_output=True, text=True, timeout=20)
         self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
         self.assertEqual(ver2.stdout.strip(), 'legado-cli 0.1.1')
+
+    def test_empty_inline_cookie_placeholder_vs_real_credentials(self):
+        session = self.root / 'empty-cookie.session.json'
+        self.server.pages['/start'] = (200, '<a href="/book">Seed</a>', {'Set-Cookie': 'clearance=PRIVATE123; Path=/'})
+        self.source['header'] = json.dumps({'Referer': self.url + '/', 'User-Agent': '', 'Cookie': ''})
+        doc1 = self.search('--session-state', session)
+        self.assertEqual(doc1['data']['search'][0]['name'], 'Seed')
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
+        self.server.seen.clear()
+        self.source['header'] = json.dumps({'Referer': self.url + '/', 'User-Agent': '', 'Cookie': '   '})
+        doc2 = self.search('--session-state', session)
+        self.assertEqual(doc2['data']['search'][0]['name'], 'Seed')
+        self.assertIn('clearance=PRIVATE123', self.server.seen[0][1].get('Cookie', ''))
+        for bad_header in ({'Cookie': 'sid=PRIVATE123'}, {'Authorization': 'Bearer PRIVATE123'}):
+            self.server.seen.clear()
+            self.source['header'] = json.dumps(bad_header)
+            bad = self.search('--session-state', session, code=4)
+            self.assertEqual(bad['diagnostics'][0]['code'], 'INLINE_CREDENTIALS')
+            self.assertEqual(self.paths(), [])
+
+    def _start_mock_legado_web(self, initial_sources, ws_behavior):
+        import base64
+        import hashlib
+        import socketserver
+        import struct
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import parse_qs, urlsplit
+
+        store = {s['bookSourceUrl']: dict(s) for s in initial_sources}
+        events = []
+
+        class LegadoHttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args): return
+            def _send_html_json(self, obj):
+                raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(200)
+                # NanoHTTPD in Legado defaults to text/html for JSON envelopes.
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                u = urlsplit(self.path)
+                events.append(('GET', u.path))
+                if u.path == '/getBookSources':
+                    if not store:
+                        self._send_html_json({'isSuccess': False, 'errorMsg': '书源列表为空'})
+                    else:
+                        self._send_html_json({'isSuccess': True, 'errorMsg': '', 'data': list(store.values())})
+                elif u.path == '/getBookSource':
+                    target = (parse_qs(u.query).get('url') or [''])[0]
+                    item = store.get(target)
+                    if item is None:
+                        self._send_html_json({'isSuccess': False, 'errorMsg': '未找到书源'})
+                    else:
+                        self._send_html_json({'isSuccess': True, 'errorMsg': '', 'data': item})
+                else:
+                    self.send_response(404); self.end_headers()
+
+            def do_POST(self):
+                u = urlsplit(self.path)
+                length = int(self.headers.get('Content-Length', '0'))
+                body = self.rfile.read(length).decode('utf-8')
+                events.append(('POST', u.path))
+                if u.path == '/saveBookSource':
+                    obj = json.loads(body)
+                    store[obj['bookSourceUrl']] = obj
+                    self._send_html_json({'isSuccess': True, 'errorMsg': '', 'data': ''})
+                elif u.path == '/deleteBookSources':
+                    items = json.loads(body)
+                    for item in items:
+                        store.pop(item.get('bookSourceUrl'), None)
+                    self._send_html_json({'isSuccess': True, 'errorMsg': '', 'data': '已执行'})
+                else:
+                    self.send_response(404); self.end_headers()
+
+        class WsHandler(socketserver.BaseRequestHandler):
+            def _recv_exact(self, n):
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = self.request.recv(n - len(buf))
+                    if not chunk:
+                        return None
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def _recv_frame(self):
+                hdr = self._recv_exact(2)
+                if not hdr:
+                    return None
+                opcode = hdr[0] & 0x0F
+                masked = bool(hdr[1] & 0x80)
+                length = hdr[1] & 0x7F
+                if length == 126:
+                    length = struct.unpack('!H', self._recv_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack('!Q', self._recv_exact(8))[0]
+                mask = self._recv_exact(4) if masked else None
+                payload = self._recv_exact(length) if length else b''
+                if mask:
+                    payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+                return opcode, payload
+
+            def _send_frame(self, opcode, payload):
+                n = len(payload)
+                out = bytearray([0x80 | opcode])
+                if n < 126:
+                    out.append(n)
+                elif n < 65536:
+                    out.append(126); out.extend(struct.pack('!H', n))
+                else:
+                    out.append(127); out.extend(struct.pack('!Q', n))
+                out.extend(payload)
+                self.request.sendall(bytes(out))
+
+            def handle(self):
+                req = b''
+                while b'\r\n\r\n' not in req:
+                    chunk = self.request.recv(4096)
+                    if not chunk:
+                        return
+                    req += chunk
+                lines = req.decode('latin1').split('\r\n')
+                hdrs = {k.lower().strip(): v.strip() for ln in lines[1:] if ':' in ln for k, v in [ln.split(':', 1)]}
+                key = hdrs.get('sec-websocket-key', '')
+                accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                self.request.sendall((
+                    'HTTP/1.1 101 Switching Protocols\r\n'
+                    'Upgrade: websocket\r\n'
+                    'Connection: Upgrade\r\n'
+                    f'Sec-WebSocket-Accept: {accept}\r\n\r\n'
+                ).encode('ascii'))
+                frame = self._recv_frame()
+                if not frame:
+                    return
+                _, payload = frame
+                msg = json.loads(payload.decode('utf-8'))
+                events.append(('WS', msg.get('tag'), msg.get('key')))
+                mode = ws_behavior['mode']
+                if mode == 'hang':
+                    self.request.settimeout(5)
+                    try:
+                        self.request.recv(1)
+                    except OSError:
+                        pass
+                    return
+                for line in ws_behavior.get('frames', []):
+                    self._send_frame(0x1, line.encode('utf-8'))
+                close_body = struct.pack('!H', 1000) + '调试结束'.encode('utf-8')
+                self._send_frame(0x8, close_body)
+
+        class ThreadedTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        http_srv = ThreadingHTTPServer(('127.0.0.1', 0), LegadoHttpHandler)
+        ws_srv = ThreadedTCPServer(('127.0.0.1', 0), WsHandler)
+        threading.Thread(target=http_srv.serve_forever, args=(0.02,), daemon=True).start()
+        threading.Thread(target=ws_srv.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(http_srv.server_close)
+        self.addCleanup(http_srv.shutdown)
+        self.addCleanup(ws_srv.server_close)
+        self.addCleanup(ws_srv.shutdown)
+        return http_srv.server_port, ws_srv.server_address[1], store, events
+
+    def test_remote_debug_legado_web_full_lifecycle(self):
+        import socket
+        orig = dict(self.source, bookSourceName='OriginalSource', bookSourceUrl='https://mock.invalid')
+        cand = dict(self.source, bookSourceName='CandidateSource', bookSourceUrl='https://mock.invalid',
+                    header=json.dumps({'Cookie': 'sid=PRIVATE123'}))
+        self.file.write_text(json.dumps(cand))
+
+        ok_frames = [
+            '[00:00.010] ⇒开始搜索关键字:魔女之旅',
+            '[00:00.020] ︾开始解析搜索页',
+            '[00:00.030] ◇书籍总数:2',
+            '[00:00.040] ┌获取书名',
+            '[00:00.041] └魔女之旅',
+            '[00:00.050] ︽搜索页解析完成',
+            '[00:00.060] ︾开始解析详情页',
+            '[00:00.070] ┌获取作者',
+            '[00:00.071] └白石定规',
+            '[00:00.080] ︽详情页解析完成',
+            '[00:00.090] ︾开始解析目录页',
+            '[00:00.100] ◇目录总数:12',
+            '[00:00.110] ︽目录页解析完成',
+            '[00:00.120] ︾开始解析正文页',
+            '[00:00.130] ┌获取章节名称',
+            '[00:00.131] └第一章 旅途开始',
+            '[00:00.140] ┌获取正文内容',
+            '[00:00.141] └\n伊蕾娜踏上了旅途，Cookie=PRIVATE123 不应泄露。',
+            '[00:00.150] ︽正文页解析完成',
+        ]
+        ws_behavior = {'mode': 'frames', 'frames': ok_frames}
+        http_port, ws_port, store, events = self._start_mock_legado_web([orig], ws_behavior)
+
+        # 1. Normal 4-stage pass + automatic rollback to OriginalSource + secret redaction
+        doc = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                          '--ws-port', str(ws_port), '--query', '魔女之旅')
+        self.assertEqual(doc['mode'], 'legado-web')
+        self.assertTrue(doc['ok'])
+        self.assertTrue(all(s['ok'] for s in doc['stages']))
+        self.assertEqual([s['stage'] for s in doc['stages']], ['search', 'info', 'toc', 'content'])
+        self.assertEqual(doc['data']['summary']['bookName'], '魔女之旅')
+        self.assertEqual(doc['data']['summary']['chapterCount'], 12)
+        self.assertGreater(doc['data']['summary']['contentLength'], 0)
+        self.assertEqual(doc['data']['rollback']['action'], 'restore')
+        self.assertTrue(doc['data']['rollback']['ok'])
+        self.assertEqual(store['https://mock.invalid']['bookSourceName'], 'OriginalSource')
+
+        # 2. --keep-saved keeps CandidateSource
+        doc_keep = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                               '--ws-port', str(ws_port), '--query', '魔女之旅', '--keep-saved')
+        self.assertTrue(doc_keep['ok'])
+        self.assertEqual(doc_keep['data']['rollback']['action'], 'kept')
+        self.assertEqual(store['https://mock.invalid']['bookSourceName'], 'CandidateSource')
+
+        # 3. Empty store still probes online and rolls back newly saved source via /deleteBookSources
+        store.clear()
+        doc_new = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                              '--ws-port', str(ws_port), '--query', '魔女之旅')
+        self.assertTrue(doc_new['ok'])
+        self.assertTrue(doc_new['data']['probe']['online'])
+        self.assertFalse(doc_new['data']['probe']['isSuccess'])
+        self.assertEqual(doc_new['data']['rollback']['action'], 'delete')
+        self.assertEqual(store, {})
+
+        # 4. WS close code 1000 with failure logs or empty content MUST fail (exit 5) and rollback
+        store['https://mock.invalid'] = dict(orig)
+        ws_behavior['frames'] = ['[00:00.010] ︾开始解析搜索页', '[00:00.020] ︽未获取到书籍']
+        fail_search = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                                  '--ws-port', str(ws_port), '--query', '魔女之旅', code=5)
+        self.assertFalse(fail_search['ok'])
+        self.assertEqual(fail_search['data']['ws']['closeCode'], 1000)
+        self.assertEqual(fail_search['diagnostics'][0]['code'], 'REMOTE_DEBUG_FAILED')
+        self.assertEqual(store['https://mock.invalid']['bookSourceName'], 'OriginalSource')
+
+        ws_behavior['frames'] = [f for f in ok_frames if '伊蕾娜' not in f]
+        ws_behavior['frames'].insert(-1, '[00:00.141] └\n')
+        fail_empty = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                                 '--ws-port', str(ws_port), '--query', '魔女之旅', code=5)
+        self.assertFalse(fail_empty['ok'])
+        self.assertEqual(fail_empty['data']['ws']['closeCode'], 1000)
+        self.assertFalse(fail_empty['stages'][3]['ok'])
+        self.assertEqual(store['https://mock.invalid']['bookSourceName'], 'OriginalSource')
+
+        # 5. Unknown tag / silent hang triggers client timeout and still rolls back
+        ws_behavior['mode'] = 'hang'
+        timed = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{http_port}',
+                            '--ws-port', str(ws_port), '--query', '魔女之旅', '--timeout-ms', '700', code=5)
+        self.assertEqual(timed['diagnostics'][0]['code'], 'TIMEOUT')
+        self.assertEqual(store['https://mock.invalid']['bookSourceName'], 'OriginalSource')
+
+        # 6. Unreachable service reports clear LEGADO_WEB_UNREACHABLE error
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        closed_port = sock.getsockname()[1]
+        sock.close()
+        unreach = self.invoke('remote-debug', self.file, '--legado-web', f'http://127.0.0.1:{closed_port}',
+                              '--query', '魔女之旅', '--timeout-ms', '1500', code=5)
+        self.assertEqual(unreach['diagnostics'][0]['code'], 'LEGADO_WEB_UNREACHABLE')
+        self.assertFalse(unreach['data']['probe']['online'])

@@ -197,6 +197,29 @@ legado-cli run "$SOURCE_FILE" --query "$KNOWN_TITLE" --skip-explore --live --no-
 
 6. **验收不只看退出码。** 无断点、退出 0、四阶段都成功后，核对 `data.search` 首项是真实目标书、`data.info` 的作者和目录链接正确、`data.toc.chapters` 的可读章数及首末章合理、`data.content.text` 或图片内容完整。交付「根因 → 改动字段 → 离线/实网分别验证了什么 → 请求数、退出码与未覆盖项」。只报脱敏摘要，不贴原始响应、登录脚本、私有链接或完整正文。
 
+
+## 五、双端执行路径：桌面预构建 CLI 与 Android 手机端（DSH Go + 阅读 Web 服务）
+
+| 使用端 | 推荐路径 | 适用边界 |
+|---|---|---|
+| 桌面端（Linux / macOS / Windows） | 预构建 `legado-cli`（纯 JRE 21 + 系统 Chrome/Chromium/Edge，无 `bwrap`）+ 按需 `--interactive-browser --session-state` | 离线夹具、单步追踪、被动等待自然通过、桌面可见窗人工过图码并复用 `0600` 会话 |
+| Android 手机端（DSH Go / 局域网） | `legado-cli remote-debug` 直连同机阅读 App「Web 服务」（HTTP `1122` + WS `1123`） | 100% 复用真机阅读引擎、Android WebView 与已登录 Cookie；仅限可信局域网临时开启，调完即关 |
+
+### Android 手机端：DSH Go 同机联动阅读 App 三步法
+
+1. **先探活，不盲目切换**：`GET http://127.0.0.1:1122/getBookSources`（NanoHTTPD 默认返回 `text/html`，按 JSON 宽容解析 `ReturnData`；书源为空返回 `isSuccess:false` 仍代表服务在线）。
+2. **未开时按授权拉起**：优先用 DSH Go 授权无障碍控制（`mcp__phone__apps` 查找「阅读」→ `mcp__phone__open` 打开 → 导航至「我的 → Web 服务」开关；遇权限弹窗或锁屏立即 `handoff` 交还用户）。无手机控制授权或设备无非回环 IPv4 时，一步提示用户切到阅读 App 手动开启「我的 → Web 服务」。
+3. **备份 → 串行调试 → 严格判绿 → 自动回滚**：
+
+```sh
+legado-cli remote-debug "$SOURCE_FILE" --source-index 0 \
+  --legado-web http://127.0.0.1:1122 --query "$KNOWN_TITLE" --pretty
+```
+
+- 默认先 `GET /getBookSource?url=...` 备份原源到 `0600` 临时文件，再 `POST /saveBookSource` 写入候选源，串行连 `ws://127.0.0.1:1123/bookSourceDebug`（可用 `--ws-port` / `--timeout-ms` 覆盖）收集日志；退出或异常时在 `finally` 自动还原原源（新增源则 `/deleteBookSources` 清理），仅在显式传 `--keep-saved` 时保留候选源。
+- **绝不凭 WS close code `1000` 判通过**：必须由解析器确认搜索命中、详情、目录条数与非空正文四阶段全部成功，否则返回非零退出码（`5`）。
+- **安全红线**：阅读 Web 服务默认通配地址监听且无鉴权/TLS，**仅在可信家用 Wi-Fi 临时开启，调试完毕立即提醒关闭**。
+- **导入阅读 App**：Web 服务在线且确认保留时可直接加 `--keep-saved` 热写入；分享直链导入使用 `legado://booksource/importonline?src=<encoded_url>`（提供 GitHub Raw 与 jsDelivr 双直链；DSH Go 原生面板仅允许 `https://` 外链，`legado://` 需经授权 `mcp__phone__open` 唤起导入确认框）。
 ## 环境与退出码速查
 
 如果 `command -v legado-cli` 未找到命令，先确认用户允许下载预构建发行包，再用一行命令安装（仅需 Java 21 运行时 / JRE 21，无需 `git clone`、子模块或 Gradle）。不要在无关仓库执行构建。

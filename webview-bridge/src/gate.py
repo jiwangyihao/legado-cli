@@ -104,7 +104,7 @@ def _response(response, encoding, interactive=False):
     textual = (not interactive) and (content_type.startswith('text/') or any(s in content_type for s in ('html', 'json', 'xml', 'javascript')))
     if textual:
         decode = codecs.getincrementaldecoder(response.headers.get_content_charset() or encoding)('replace')
-    compression = response.getheader('Content-Encoding', 'identity').lower()
+    compression = (response.getheader('Content-Encoding') or 'identity').strip().lower() or 'identity'
     inflate = None if compression == 'identity' else zlib.decompressobj({'gzip': 31, 'deflate': 15}[compression])
     data = bytearray()
     tail = ''

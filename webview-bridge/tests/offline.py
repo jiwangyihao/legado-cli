@@ -592,5 +592,116 @@ p.communicate(sys.stdin.buffer.readline())
         self.assertIn('wv)', reply['effectiveUserAgent'])
 
 
+
+class CrossPlatformCompat(unittest.TestCase):
+    def test_windows_and_darwin_desktop_and_launch_spec(self):
+        import runtime
+        import webview
+        from unittest import mock
+        import tempfile
+
+        with mock.patch.object(runtime.sys, 'platform', 'win32'), \
+             mock.patch.object(runtime.shutil, 'which', return_value=None), \
+             mock.patch.dict(os.environ, {'PROGRAMFILES': 'C:\\Program Files', 'LOCALAPPDATA': 'C:\\Users\\u\\AppData\\Local',
+                                          'SYSTEMROOT': 'C:\\Windows', 'LEGADO_CLI_CRED_COOKIE': 'SECRET'}, clear=True):
+            self.assertEqual(runtime.detect_desktop(), {'kind': 'windows', 'display': 'desktop'})
+            cands = [str(p) for p in runtime._browser_candidates()]
+            self.assertTrue(any('chrome.exe' in c.lower() for c in cands))
+            self.assertTrue(any('msedge.exe' in c.lower() for c in cands))
+            cmd, env, is_linux = runtime._launch_spec('C:\\Chrome\\chrome.exe', 'C:\\temp\\prof',
+                                                      desktop={'kind': 'windows', 'display': 'desktop'})
+            self.assertFalse(is_linux)
+            self.assertEqual(cmd[0], 'C:\\Chrome\\chrome.exe')
+            self.assertNotIn('/bin/sh', cmd)
+            self.assertIn('--remote-debugging-port=0', cmd)
+            self.assertIn('--window-size=460,960', cmd)
+            self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
+            self.assertNotIn('LEGADO_CLI_CRED_COOKIE', env)
+
+        with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
+             mock.patch.object(runtime.os, 'name', 'posix'), \
+             mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(runtime.detect_desktop(), {'kind': 'darwin', 'display': 'aqua'})
+
+        with mock.patch.dict(os.environ, {'LEGADO_TEST_NO_DESKTOP': '1'}):
+            self.assertIsNone(runtime.detect_desktop())
+
+        # Empty User-Agent in source header falls back to default Android WebView UA
+        calls = []
+        class DummyCdp:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return {}
+        resp = {}
+        webview.configure(DummyCdp(), {'headers': {'User-Agent': '   '}}, resp, '135.0.0.0')
+        self.assertIn('; wv)', resp['effectiveUserAgent'])
+        self.assertIn('Chrome/135.0.0.0', resp['effectiveUserAgent'])
+
+        # Windows close() path must not call os.killpg or fail without POSIX signals
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 43210
+        fake_proc.poll.return_value = None
+        fake_proc.stdin = fake_proc.stdout = None
+        b = object.__new__(runtime.Browser)
+        b.ws = None
+        b.proc = fake_proc
+        b._stderr_file = None
+        b.profile_dir = tempfile.mkdtemp(prefix='legado-win-test-')
+        with mock.patch.object(runtime.sys, 'platform', 'win32'), \
+             mock.patch.object(runtime.subprocess, 'run') as run_mock:
+            b.close()
+            self.assertTrue(run_mock.called)
+            self.assertEqual(run_mock.call_args[0][0][:3], ['taskkill', '/F', '/T'])
+        self.assertFalse(os.path.exists(b.profile_dir))
+
+    def test_local_cdp_websocket_round_trip(self):
+        import base64
+        import hashlib
+        import runtime
+        import socketserver
+        import struct
+
+        class EchoWs(socketserver.BaseRequestHandler):
+            def handle(self):
+                req = b''
+                while b'\r\n\r\n' not in req:
+                    req += self.request.recv(4096)
+                lines = req.decode('latin1').split('\r\n')
+                hdrs = {k.lower().strip(): v.strip() for ln in lines[1:] if ':' in ln for k, v in [ln.split(':', 1)]}
+                accept = base64.b64encode(hashlib.sha1((hdrs['sec-websocket-key'] + runtime._LocalCdpWebSocket.GUID).encode()).digest()).decode()
+                self.request.sendall((
+                    'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                    f'Sec-WebSocket-Accept: {accept}\r\n\r\n'
+                ).encode('ascii'))
+                # Read masked client text frame
+                hdr = self.request.recv(2)
+                length = hdr[1] & 0x7F
+                mask = self.request.recv(4)
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(self.request.recv(length)))
+                # Send ping then echo response
+                self.request.sendall(bytes([0x89, 2]) + b'hi')
+                # Drain pong
+                ph = self.request.recv(2)
+                plen = ph[1] & 0x7F
+                self.request.recv(4 + plen)
+                msg = json.loads(payload.decode('utf-8'))
+                out = json.dumps({'id': msg['id'], 'result': {'product': 'Chrome/135.0.0.0'}}).encode('utf-8')
+                self.request.sendall(bytes([0x81, len(out)]) + out)
+
+        class Server(socketserver.ThreadingMixIn, socketserver.TCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        srv = Server(('127.0.0.1', 0), EchoWs)
+        threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ws = runtime._LocalCdpWebSocket(srv.server_address[1], '/devtools/browser/test', timeout=5.0)
+        self.addCleanup(ws.close)
+        ws.send_text(json.dumps({'id': 1, 'method': 'Browser.getVersion', 'params': {}}))
+        reply = json.loads(ws.recv_text(timeout=5.0))
+        self.assertEqual(reply['id'], 1)
+        self.assertEqual(reply['result']['product'], 'Chrome/135.0.0.0')
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

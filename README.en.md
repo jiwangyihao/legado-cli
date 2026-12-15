@@ -47,7 +47,7 @@ Look for `legado-cli 0.1.1`, `"ok": true`, the book `River`, the first chapter `
 
 ## What should I give my assistant?
 
-Provide source JSON, a title known to be in the catalogue, the failing step and sanitized page samples. For example: “I expect 80 chapters but only see the first 20. Here’s the HTML from the first two pages and the last page.” Never share cookies, account details or passwords. Start offline; passive browser JS wait pages resolve naturally in a standard browser, while interactive captchas and login walls stop by default unless you opt into `--interactive-browser --session-state` on a real desktop to persist a `0600` session.
+Provide source JSON, a title known to be in the catalogue, the failing step and sanitized page samples. For example: “I expect 80 chapters but only see the first 20. Here’s the HTML from the first two pages and the last page.” Never share cookies, account details or passwords. On desktop, start offline; passive browser JS wait pages resolve naturally, while interactive captchas and login walls stop by default unless you opt into `--interactive-browser --session-state` to persist a private `0600` session. On Android (DSH Go) or a trusted LAN, you can also run `legado-cli remote-debug <source.json> --legado-web http://127.0.0.1:1122 --query <title>` against Legado App's Web Service with automatic backup, serialized four-stage verification and rollback (turn off Web Service once finished).
 
 [Source writing and troubleshooting guide](skills/legado-cli/SKILL.md) · [Development: source build, browser, tests and safety](docs/DEVELOPMENT.md)
 

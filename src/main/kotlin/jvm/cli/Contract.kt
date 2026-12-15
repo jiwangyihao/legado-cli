@@ -20,7 +20,7 @@ fun parse(path: Path): JsonElement = try {
 fun requireArg(ok: Boolean, code: String = "INVALID_ARGUMENT") { if (!ok) throw Stop(code, 2) }
 val stages = linkedMapOf("search" to "ruleSearch", "info" to "ruleBookInfo", "toc" to "ruleToc",
     "content" to "ruleContent", "explore" to "ruleExplore")
-val commands = stages.keys + setOf("validate", "inspect", "run", "replay")
+val commands = stages.keys + setOf("validate", "inspect", "run", "replay", "remote-debug")
 class Options(args: Array<String>) {
     val command = args.firstOrNull()?.takeIf { it in commands } ?: "unknown"
     val paths = ArrayList<Path>()
@@ -31,15 +31,22 @@ class Options(args: Array<String>) {
         it.toIntOrNull()?.takeIf { n -> n >= min } ?: throw Stop("INVALID_ARGUMENT",2)
     } ?: default
     val static get() = command in setOf("validate", "inspect")
+    val remoteDebug get() = command == "remote-debug"
     val live get() = has("live")
     val anonymous get() = has("no-cookies")
     val interactiveBrowser get() = has("interactive-browser")
-    val mode get() = if (static) "offline" else if (live) "live" else "replay"
+    val mode get() = when {
+        static -> "offline"
+        remoteDebug -> "legado-web"
+        live -> "live"
+        else -> "replay"
+    }
     val selectors = listOf("source-index", "source-name", "source-url")
     init {
-        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser")
+        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser","keep-saved")
         val params = selectors + listOf("query","book-url","toc-url","chapter-url","explore-url","explore-index",
-            "fixture","timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at")
+            "fixture","timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at",
+            "legado-web","ws-port")
         var i = 1
         while (i < args.size) {
             val arg = args[i++]
@@ -52,12 +59,21 @@ class Options(args: Array<String>) {
         requireArg(command != "unknown" && paths.isNotEmpty() && (command == "validate" || paths.size == 1))
         requireArg(selectors.count(::has) <= 1 && !(has("explore-url") && has("explore-index")))
         requireArg(!live || !(has("only-field") || has("break-at") || has("fixture")))
-        if (anonymous) requireArg(!static && !has("session-state") && !has("cred-file") && !interactiveBrowser, "ANONYMOUS_CONFLICT")
+        if (anonymous) requireArg(!static && !remoteDebug && !has("session-state") && !has("cred-file") && !interactiveBrowser, "ANONYMOUS_CONFLICT")
         if (has("skip-explore")) requireArg(command in setOf("run","replay") && !has("explore-index") && !has("explore-url"))
         if (static) requireArg(!live && !has("session-state") && !has("cred-file") && !has("fixture") && !interactiveBrowser)
         if (command == "replay") requireArg(!live && !has("fixture"))
-        if (!static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
-        if (command in setOf("run","search")) requireArg(has("query"))
+        if (remoteDebug) {
+            requireArg(has("legado-web") && has("query"))
+            requireArg(!live && !interactiveBrowser && !has("fixture") && !has("session-state") && !has("cred-file") &&
+                !has("only-field") && !has("break-at") && !has("explore-url") && !has("explore-index") &&
+                !has("book-url") && !has("toc-url") && !has("chapter-url"))
+            if (has("ws-port")) requireArg(number("ws-port", 1, 1) <= 65535)
+        } else {
+            requireArg(!has("legado-web") && !has("ws-port") && !has("keep-saved"))
+            if (!static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
+        }
+        if (command in setOf("run","search","remote-debug")) requireArg(has("query"))
         if (command in setOf("info","toc","content")) requireArg(has(mapOf("info" to "book-url", "toc" to "toc-url", "content" to "chapter-url").getValue(command)))
         number("source-index", 0); number("explore-index", 0)
     }

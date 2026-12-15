@@ -7,6 +7,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -24,6 +25,7 @@ def main():
                   effectiveUserAgent=None, challenge=dict(detected=False, reason=None, signals=[]),
                   diagnostics=diagnostics)
     browser = None
+    watchdog = None
     interactive = False
     phase = 'sandbox'
     try:
@@ -49,7 +51,13 @@ def main():
                 allow_no_sandbox = True
         browser = Browser(binary, desktop=desktop if interactive else None, allow_no_sandbox=allow_no_sandbox)
         deadline = time.monotonic() + timeout
-        signal.setitimer(signal.ITIMER_REAL, timeout)
+        browser.deadline = deadline
+        if hasattr(signal, 'setitimer') and hasattr(signal, 'ITIMER_REAL'):
+            signal.setitimer(signal.ITIMER_REAL, timeout)
+        else:
+            watchdog = threading.Timer(timeout + 1.0, browser.close)
+            watchdog.daemon = True
+            watchdog.start()
         version = browser.start(diagnostics)
         phase = 'profile'
         headers = configure(browser, req, result, version)
@@ -81,6 +89,8 @@ def main():
         # Only static names: exception text may contain tokens, cookies or script output.
         diagnostics.update(errorStage=phase, errorType=type(exc).__name__)
     finally:
+        if watchdog is not None:
+            watchdog.cancel()
         if browser is not None:
             browser.close()
     diagnostics['durationMs'] = round((time.monotonic() - start) * 1000)

@@ -31,6 +31,10 @@ cp "$ROOT"/build/install/legado-cli/lib/*.jar "$PKG/lib/"
 
 cp "$ROOT/webview-bridge/bin/legado-webview-bridge" "$PKG/webview-bridge/bin/legado-webview-bridge"
 chmod 755 "$PKG/webview-bridge/bin/legado-webview-bridge"
+if [ -f "$ROOT/webview-bridge/bin/legado-webview-bridge.cmd" ]; then
+  cp "$ROOT/webview-bridge/bin/legado-webview-bridge.cmd" "$PKG/webview-bridge/bin/legado-webview-bridge.cmd"
+  chmod 644 "$PKG/webview-bridge/bin/legado-webview-bridge.cmd"
+fi
 for py in "$ROOT"/webview-bridge/src/*.py; do
   cp "$py" "$PKG/webview-bridge/src/"
 done

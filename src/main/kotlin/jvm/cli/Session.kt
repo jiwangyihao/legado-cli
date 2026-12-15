@@ -12,7 +12,6 @@ import okhttp3.Headers
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.nio.file.*
-import java.nio.file.attribute.PosixFilePermissions
 
 object Session {
     val headers = linkedMapOf<String,String>()
@@ -93,7 +92,7 @@ object Session {
             for (name in inline) {
                 val value = headers.remove(name).orEmpty()
                 Secrets.header(name,value)
-                if (reject && value.isNotEmpty()) throw Stop("INLINE_CREDENTIALS",4)
+                if (reject && value.isNotBlank()) throw Stop("INLINE_CREDENTIALS",4)
             }
             if (inline.isNotEmpty()) source.header = json.toJson(headers)
         }
@@ -168,10 +167,16 @@ object Session {
         }
         val state = row("jar" to jar,"cookies" to cookies,"userAgent" to userAgent,"cache" to cache,"book" to bookState,"chapter" to chapterState)
         store.add(key,withoutCredentials(json.toJsonTree(state)))
-        val tmp = Files.createTempFile(p.parent,".legado-",".tmp",PosixFilePermissions.asFileAttribute(privateMode))
+        val parent = p.parent ?: Path.of(".").toAbsolutePath()
+        Files.createDirectories(parent)
+        val tmp = createPrivateTempFile(parent, ".legado-", ".tmp")
         try {
             Files.newBufferedWriter(tmp).use { json.toJson(store,it) }
-            Files.move(tmp,p,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE)
+            try {
+                Files.move(tmp,p,StandardCopyOption.REPLACE_EXISTING,StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp,p,StandardCopyOption.REPLACE_EXISTING)
+            }
         } finally { Files.deleteIfExists(tmp) }
     }
 }

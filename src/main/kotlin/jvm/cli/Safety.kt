@@ -6,6 +6,8 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.*
+import java.nio.file.attribute.AclEntryType
+import java.nio.file.attribute.AclFileAttributeView
 import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
@@ -16,10 +18,74 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun elapsed(start: Long) = (System.nanoTime() - start) / 1_000_000
 fun HttpUrl.origin() = "$scheme://$host:$port"
 fun String.sha256() = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(toByteArray()))
+val isWindows = System.getProperty("os.name", "").startsWith("Windows", ignoreCase = true)
+val isMac = System.getProperty("os.name", "").startsWith("Mac", ignoreCase = true)
 val privateMode = PosixFilePermissions.fromString("rw-------")
+val privateDirMode = PosixFilePermissions.fromString("rwx------")
+fun isPosixFs(path: Path) = path.fileSystem.supportedFileAttributeViews().contains("posix")
+fun restrictWindowsAcl(path: Path) {
+    val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
+    if (aclView != null) {
+        runCatching {
+            val owner = aclView.owner
+            val kept = aclView.acl.filter { entry ->
+                val who = entry.principal().name.substringAfterLast('\\').lowercase()
+                entry.principal() == owner || who == "system" || who == "administrators"
+            }
+            if (kept.isNotEmpty()) aclView.acl = kept
+        }
+    } else {
+        val f = path.toFile()
+        f.setReadable(false, false); f.setReadable(true, true)
+        f.setWritable(false, false); f.setWritable(true, true)
+    }
+}
+fun createPrivateDir(path: Path) {
+    if (isPosixFs(path)) {
+        Files.createDirectories(path, PosixFilePermissions.asFileAttribute(privateDirMode))
+    } else {
+        Files.createDirectories(path)
+        restrictWindowsAcl(path)
+    }
+}
+fun createPrivateTempFile(dir: Path, prefix: String, suffix: String): Path {
+    return if (isPosixFs(dir)) {
+        Files.createTempFile(dir, prefix, suffix, PosixFilePermissions.asFileAttribute(privateMode))
+    } else {
+        val tmp = Files.createTempFile(dir, prefix, suffix)
+        restrictWindowsAcl(tmp)
+        tmp
+    }
+}
+fun openPrivateChannel(path: Path): FileChannel {
+    val opts = setOf(StandardOpenOption.CREATE, StandardOpenOption.READ, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)
+    return if (isPosixFs(path)) {
+        FileChannel.open(path, opts, PosixFilePermissions.asFileAttribute(privateMode))
+    } else {
+        val ch = FileChannel.open(path, opts)
+        restrictWindowsAcl(path)
+        ch
+    }
+}
 fun privateFile(path: Path) {
-    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || Files.getPosixFilePermissions(path) != privateMode ||
-        Files.getOwner(path).name != System.getProperty("user.name")) throw Stop("PRIVATE_FILE_REQUIRED", 4)
+    if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) throw Stop("PRIVATE_FILE_REQUIRED", 4)
+    if (isPosixFs(path)) {
+        if (Files.getPosixFilePermissions(path) != privateMode ||
+            Files.getOwner(path).name != System.getProperty("user.name")) throw Stop("PRIVATE_FILE_REQUIRED", 4)
+        return
+    }
+    val owner = runCatching { Files.getOwner(path).name.substringAfterLast('\\') }.getOrDefault("")
+    val me = System.getProperty("user.name", "")
+    if (owner.isNotEmpty() && !owner.equals(me, true) && !owner.equals("Administrators", true)) {
+        throw Stop("PRIVATE_FILE_REQUIRED", 4)
+    }
+    val aclView = Files.getFileAttributeView(path, AclFileAttributeView::class.java)
+    if (aclView != null) {
+        val worldAllow = aclView.acl.any { entry ->
+            entry.type() == AclEntryType.ALLOW && entry.principal().name.substringAfterLast('\\').equals("Everyone", true)
+        }
+        if (worldAllow) throw Stop("PRIVATE_FILE_REQUIRED", 4)
+    }
 }
 private const val hidden = "[REDACTED]"
 object Secrets {
@@ -69,11 +135,17 @@ object Secrets {
 class SiteLocks(private val interval: Int, private val timeout: Int) {
     private val gates = ConcurrentHashMap<String, Semaphore>()
     private val dir by lazy {
-        val parent = System.getenv("LEGADO_CLI_LOCK_DIR") ?: "${System.getProperty("user.home")}/.local/state/legado-cli/locks"
+        val parent = System.getenv("LEGADO_CLI_LOCK_DIR") ?: if (isWindows) {
+            System.getenv("LOCALAPPDATA")?.takeIf { it.isNotBlank() }?.let { Path.of(it, "legado-cli", "locks").toString() }
+                ?: Path.of(System.getProperty("user.home"), ".local", "state", "legado-cli", "locks").toString()
+        } else "${System.getProperty("user.home")}/.local/state/legado-cli/locks"
         val path = Path.of(parent)
-        Files.createDirectories(path, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
-        if (Files.isSymbolicLink(path) || Files.getOwner(path).name != System.getProperty("user.name") ||
-            Files.getPosixFilePermissions(path).any { !it.name.startsWith("OWNER_") }) throw Stop("UNSAFE_LOCK_DIR",4)
+        createPrivateDir(path)
+        if (Files.isSymbolicLink(path)) throw Stop("UNSAFE_LOCK_DIR", 4)
+        if (isPosixFs(path)) {
+            if (Files.getOwner(path).name != System.getProperty("user.name") ||
+                Files.getPosixFilePermissions(path).any { !it.name.startsWith("OWNER_") }) throw Stop("UNSAFE_LOCK_DIR", 4)
+        }
         path
     }
     fun acquire(host: String): AutoCloseable {
@@ -83,20 +155,21 @@ class SiteLocks(private val interval: Int, private val timeout: Int) {
         if (!gate.tryAcquire(timeout.toLong(), TimeUnit.MILLISECONDS)) throw Stop("SITE_BUSY",4)
         var file: FileChannel? = null
         try {
-            val channel = FileChannel.open(dir.resolve(id),setOf(StandardOpenOption.CREATE, StandardOpenOption.READ,
-                StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS),PosixFilePermissions.asFileAttribute(privateMode))
+            val channel = openPrivateChannel(dir.resolve(id))
             file = channel
             while (channel.tryLock() == null) {
                 if (elapsed(start) >= timeout) throw Stop("SITE_BUSY",4)
                 Thread.sleep(20)
             }
-            val stamp = ByteBuffer.allocate(8)
-            if (channel.read(stamp, 0) == 8) {
-                val delay = stamp.getLong(0) + interval - System.currentTimeMillis()
-                if (delay in 1..interval.toLong()) Thread.sleep(delay)
+            if (interval > 0) {
+                val stamp = ByteBuffer.allocate(8)
+                if (channel.read(stamp, 0) == 8) {
+                    val delay = stamp.getLong(0) + interval - System.currentTimeMillis()
+                    if (delay in 1..interval.toLong()) Thread.sleep(delay)
+                }
+                Guard.check()
+                channel.write(stamp.clear().putLong(System.currentTimeMillis()).flip(), 0)
             }
-            Guard.check()
-            channel.write(stamp.clear().putLong(System.currentTimeMillis()).flip(), 0)
             return AutoCloseable { try { channel.close() } finally { gate.release() } }
         } catch (t: Throwable) {
             file?.close(); gate.release(); throw t

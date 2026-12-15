@@ -37,7 +37,7 @@ private object Egress : SecurityManager() {
     }
     override fun checkConnect(host: String, port: Int, context: Any?) = checkConnect(host,port)
     override fun checkExec(cmd: String) {
-        if (cmd != Browser.executable.toString()) unsupported("process")
+        if (!Browser.isAllowedExec(cmd)) unsupported("process")
     }
 }
 
@@ -67,6 +67,7 @@ object Transport {
                 override fun openConnection(url: URL, proxy: Proxy) = openConnection(url)
             }
         }
+        Browser.prepare()
         System.setSecurityManager(Egress)
     }
     private fun build(js: Boolean) = base.newBuilder().addInterceptor { chain ->
