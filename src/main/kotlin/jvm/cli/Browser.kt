@@ -39,7 +39,7 @@ private class Admission(private val budget: Budget, private val js: Boolean, pri
                     val url = msg.str("url")
                     val uri = url.toHttpUrlOrNull() ?: throw Stop("OFFLINE_BLOCKED",4)
                     if (uri.host == "127.0.0.1" && uri.port == server.address.port) throw Stop("OFFLINE_BLOCKED",4)
-                    leases[id] = budget.admit(url,msg.str("method"),js,msg["redirect"].asBoolean,true)
+                    leases[id] = budget.admit(url,msg.str("method"),js,msg["redirect"].asBoolean,true,interactive)
                     row("ok" to true,"allowed" to true,"requestId" to id,"remainingRequests" to budget.remaining)
                 }
                 "release" -> {

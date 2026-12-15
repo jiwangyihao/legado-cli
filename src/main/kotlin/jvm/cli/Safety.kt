@@ -201,18 +201,18 @@ class Budget(val args: Options) {
     fun screen(status: Int, text: String = "", challenge: Boolean = false, allowPassive: Boolean = !args.anonymous) {
         checkRestricted(status, text, challenge, allowPassive)?.let { reject(it) }
     }
-    fun admit(raw: String, method: String, js: Boolean, redirect: Boolean, browser: Boolean = false): Lease {
+    fun admit(raw: String, method: String, js: Boolean, redirect: Boolean, browser: Boolean = false, interactive: Boolean = false): Lease {
         Guard.check()
         val url = raw.toHttpUrlOrNull() ?: reject("OFFLINE_BLOCKED")
         if (url.username.isNotEmpty() || url.password.isNotEmpty()) reject("CREDENTIAL_IN_URL")
         if (browser && !args.live && url.origin() !in allowed) reject("OFFLINE_BLOCKED")
         if (args.live && !args.has("allow-high-risk") && highRisk(url.host)) reject("HIGH_RISK")
-        if (interactiveChallengePattern.containsMatchIn(raw) || (args.anonymous && passiveWaitPattern.containsMatchIn(raw))) reject("CHALLENGE_REQUIRED")
+        if (!interactive && (interactiveChallengePattern.containsMatchIn(raw) || (args.anonymous && passiveWaitPattern.containsMatchIn(raw)))) reject("CHALLENGE_REQUIRED")
         synchronized(this) {
             if (remaining <= 0) reject("BUDGET_EXCEEDED")
             if (redirect && counts["redirectHops"] as Int >= redirects) reject("REDIRECT_LIMIT")
         }
-        val lock = if (args.live) locks.acquire(url.host) else null
+        val lock = if (args.live && !interactive) locks.acquire(url.host) else null
         try {
             synchronized(this) {
                 Guard.check()

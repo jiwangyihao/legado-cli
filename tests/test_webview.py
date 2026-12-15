@@ -436,3 +436,84 @@ class Bridge(Local):
         self.assertEqual(doc2['data']['search'][0]['name'], 'PlaceholderOk')
         self.assertIn('clearance=PRIVATE123', self.server.seen[0][1].get('Cookie', ''))
         self.assertIn('wv)', self.server.seen[0][1].get('User-Agent', ''))
+
+    def test_interactive_admits_challenge_assets_while_noninteractive_rejects(self):
+        # 1. Non-interactive mode must still reject URLs matching challenges.cloudflare.com / captcha
+        self.source['searchUrl'] = '/start,{"webView":true}'
+        self.server.pages = {
+            '/start': (200, '<script src="/challenges.cloudflare.com/turnstile.js"></script><a href="/b">Nope</a>', {}),
+            '/challenges.cloudflare.com/turnstile.js': (200, 'window.cfLoaded=true;', {}),
+        }
+        blocked = self.search(code=4)
+        self.assertEqual(blocked['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
+        self.assertNotIn('/challenges.cloudflare.com/turnstile.js', self.paths())
+
+        # 2. Interactive mode must admit challenge/captcha widget assets without blocking or serial stall
+        display = self._start_test_xvfb()
+        self.env['LEGADO_TEST_DESKTOP_DISPLAY'] = display
+        self.server.seen.clear()
+        arrived = threading.Event()
+        captcha = ('<html><body><p>请输入图片中的验证码</p>'
+                   '<script src="/challenges.cloudflare.com/turnstile.js"></script>'
+                   '<img src="/captcha/widget.png">'
+                   '<form action="/verify" method="get">'
+                   '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
+                   '<button type="submit">Go</button></form></body></html>')
+        class AssetHandler(Pages):
+            def do_GET(self):
+                self.server.seen.append((self.path, self.headers))
+                cookie = self.headers.get('Cookie', '')
+                if self.path == '/start':
+                    if 'clearance=PRIVATE123' in cookie:
+                        body = '<a href="/book">AssetOk</a>'
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/html; charset=utf-8')
+                        self.send_header('Content-Length', str(len(body.encode())))
+                        self.end_headers()
+                        self.wfile.write(body.encode())
+                        return
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Content-Length', str(len(captcha.encode())))
+                    self.end_headers()
+                    self.wfile.write(captcha.encode())
+                    return
+                if self.path == '/challenges.cloudflare.com/turnstile.js':
+                    body = 'window.turnstileReady=true;'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/javascript')
+                    self.send_header('Content-Length', str(len(body.encode())))
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                    return
+                if self.path == '/captcha/widget.png':
+                    arrived.set()
+                    png = b'\x89PNG\r\n\x1a\n'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'image/png')
+                    self.send_header('Content-Length', str(len(png)))
+                    self.end_headers()
+                    self.wfile.write(png)
+                    return
+                if self.path.startswith('/verify') and 'code=SOLVE' in self.path:
+                    self.send_response(302)
+                    self.send_header('Set-Cookie', 'clearance=PRIVATE123; HttpOnly; Path=/')
+                    self.send_header('Location', '/start')
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+        self.source['searchUrl'] = '/start'
+        self.server.RequestHandlerClass = AssetHandler
+        session = self.root / 'challenge-assets.session.json'
+        def human():
+            if arrived.wait(10):
+                self._drive_x11(display, 'solve')
+        t = threading.Thread(target=human, daemon=True)
+        t.start()
+        doc = self.search('--interactive-browser', '--session-state', session, '--max-requests', '15', '--timeout-ms', '20000')
+        t.join(timeout=5)
+        self.assertEqual(doc['data']['search'][0]['name'], 'AssetOk')
+        self.assertIn('/challenges.cloudflare.com/turnstile.js', self.paths())
+        self.assertIn('/captcha/widget.png', self.paths())
+        self.assertEqual(session.stat().st_mode & 0o777, 0o600)
