@@ -77,39 +77,104 @@ def _ua_metadata(ua, chrome, android, mobile):
     )
 
 
-def configure(cdp, request, response, version):
+def _cdp_accept_language(raw, locale):
+    if raw and str(raw).strip():
+        # CDP Emulation.setUserAgentOverride appends ;q= weights automatically.
+        langs = [part.split(';', 1)[0].strip() for part in str(raw).split(',')]
+        langs = [lang for lang in langs if lang]
+        if langs:
+            return ','.join(langs)
+    return 'zh-CN,zh,en-US,en' if locale == 'zh-CN' else locale
+
+
+def resolve_user_agent(request, version=None):
+    profile = request.get('deviceProfile') or {}
+    headers = {k.lower(): v for k, v in (request.get('headers') or {}).items()}
+    explicit_ua = (headers.get('user-agent') or '').strip()
+    android = str(profile.get('androidVersion', '14'))
+    if explicit_ua:
+        chrome_m = re.search(r'Chrome/(\d+(?:\.\d+)*)', explicit_ua)
+        android_m = re.search(r'Android\s+(\d+(?:\.\d+)*)', explicit_ua)
+        chrome = chrome_m.group(1) if chrome_m else (profile.get('chromeVersion') or version)
+        if android_m:
+            android = android_m.group(1)
+        return explicit_ua, chrome, android
+    chrome = profile.get('chromeVersion') or version
+    if not chrome:
+        return None, None, android
+    ua = (
+        f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
+        f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36')
+    return ua, chrome, android
+
+
+def build_emulation_profile(request, version=None):
     profile = request.get('deviceProfile') or {}
     viewport = profile.get('viewport') or {'width': 412, 'height': 915}
     locale = profile.get('locale', 'zh-CN')
     headers = {k.lower(): v for k, v in (request.get('headers') or {}).items()}
-    explicit_ua = (headers.get('user-agent') or '').strip()
-    if explicit_ua:
-        ua = explicit_ua
-        chrome_m = re.search(r'Chrome/(\d+(?:\.\d+)*)', explicit_ua)
-        android_m = re.search(r'Android\s+(\d+(?:\.\d+)*)', explicit_ua)
-        chrome = chrome_m.group(1) if chrome_m else (profile.get('chromeVersion') or version)
-        android = android_m.group(1) if android_m else str(profile.get('androidVersion', '14'))
-    else:
-        chrome = profile.get('chromeVersion') or version
-        android = str(profile.get('androidVersion', '14'))
-        ua = (
-            f'Mozilla/5.0 (Linux; Android {android}; Pixel 8 Build/UQ1A.240205.002; wv) '
-            f'AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/{chrome} Mobile Safari/537.36')
+    ua, chrome, android = resolve_user_agent(request, version)
+    if not ua:
+        return headers, None
     mobile = profile.get('isMobile', True)
-    brands, metadata = _ua_metadata(ua, chrome, android, mobile)
-    accept_lang = headers.get('accept-language') or ('zh-CN,zh;q=0.9,en-US;q=0.8,en;q=0.7' if locale == 'zh-CN' else locale)
-    cdp.call('Emulation.setDeviceMetricsOverride', **viewport, screenWidth=viewport['width'],
-             screenHeight=viewport['height'], mobile=mobile,
-             deviceScaleFactor=profile.get('deviceScaleFactor', 2.75))
-    cdp.call('Emulation.setTouchEmulationEnabled', enabled=profile.get('hasTouch', True), maxTouchPoints=5)
-    cdp.call('Emulation.setTimezoneOverride', timezoneId=profile.get('timezoneId', 'Asia/Shanghai'))
-    cdp.call('Emulation.setLocaleOverride', locale=locale)
-    cdp.call('Emulation.setUserAgentOverride', userAgent=ua, userAgentMetadata=metadata,
-             acceptLanguage=accept_lang, platform='Linux armv8l')
-    response['effectiveUserAgent'] = ua
+    brands, metadata = _ua_metadata(ua, chrome or version or '0.0.0.0', android, mobile)
+    accept_lang = _cdp_accept_language(headers.get('accept-language'), locale)
+    emulation = dict(
+        ua=ua,
+        brands=brands,
+        metadata=metadata,
+        accept_lang=accept_lang,
+        platform='Linux armv8l',
+        viewport=viewport,
+        mobile=mobile,
+        device_scale_factor=profile.get('deviceScaleFactor', 2.75),
+        has_touch=profile.get('hasTouch', True),
+        max_touch_points=5,
+        timezone_id=profile.get('timezoneId', 'Asia/Shanghai'),
+        locale=locale,
+    )
+    return headers, emulation
+
+
+def apply_emulation(cdp, emulation, target_type='page', session_id=None, async_send=False):
+    def invoke(method, **params):
+        fn = cdp.send if async_send else cdp.call
+        try:
+            if session_id is not None:
+                fn(method, session_id=session_id, **params)
+            else:
+                fn(method, **params)
+        except (RuntimeError, OSError):
+            if not async_send:
+                raise
+
+    viewport = emulation['viewport']
+    if target_type == 'page':
+        invoke('Emulation.setDeviceMetricsOverride', **viewport, screenWidth=viewport['width'],
+               screenHeight=viewport['height'], mobile=emulation['mobile'],
+               deviceScaleFactor=emulation['device_scale_factor'])
+    if target_type in ('page', 'iframe'):
+        invoke('Emulation.setTouchEmulationEnabled', enabled=emulation['has_touch'],
+               maxTouchPoints=emulation['max_touch_points'])
+    invoke('Emulation.setTimezoneOverride', timezoneId=emulation['timezone_id'])
+    if target_type in ('page', 'iframe'):
+        invoke('Emulation.setLocaleOverride', locale=emulation['locale'])
+    invoke('Emulation.setUserAgentOverride', userAgent=emulation['ua'],
+           userAgentMetadata=emulation['metadata'], acceptLanguage=emulation['accept_lang'],
+           platform=emulation['platform'])
+
+
+def configure(cdp, request, response, version):
+    headers, emulation = build_emulation_profile(request, version)
+    apply_emulation(cdp, emulation, target_type='page')
+    try:
+        cdp._emulation = emulation
+    except AttributeError:
+        pass
+    response['effectiveUserAgent'] = emulation['ua']
     response['clientHints'] = {
-        'Sec-CH-UA': ', '.join(f'"{b["brand"]}";v="{b["version"]}"' for b in brands),
-        'Sec-CH-UA-Mobile': '?1' if mobile else '?0', 'Sec-CH-UA-Platform': '"Android"',
+        'Sec-CH-UA': ', '.join(f'"{b["brand"]}";v="{b["version"]}"' for b in emulation['brands']),
+        'Sec-CH-UA-Mobile': '?1' if emulation['mobile'] else '?0', 'Sec-CH-UA-Platform': '"Android"',
     }
     return headers
 
@@ -175,12 +240,21 @@ class RequestPairing:
 
 
 class WebView:
-    def __init__(self, cdp, req, response, headers, deadline=None, emit=None):
+    def __init__(self, cdp, req, response, headers, deadline=None, emit=None, emulation=None):
         self.cdp = cdp
         self.result = response
         self.stats = response['diagnostics']
         self.interactive = bool(req.get('interactive'))
         self.emit = emit or (lambda *a, **kw: None)
+        self.emulation = emulation or getattr(cdp, '_emulation', None)
+        if self.emulation is None:
+            fallback_req = dict(req)
+            if response.get('effectiveUserAgent'):
+                merged_hdrs = dict(req.get('headers') or {})
+                merged_hdrs.setdefault('User-Agent', response['effectiveUserAgent'])
+                fallback_req['headers'] = merged_hdrs
+            _, self.emulation = build_emulation_profile(fallback_req)
+        self.child_sessions = set()
         self._last_nav_state = None
         self._last_title = ''
         self.clear_since = None
@@ -404,12 +478,42 @@ class WebView:
         self.result['jsResult'] = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(',', ':'))
         return True
 
+    def _send_child(self, session_id, method, **params):
+        try:
+            self.cdp.send(method, session_id=session_id, **params)
+        except (RuntimeError, OSError):
+            pass
+
+    def _attach_child(self, params):
+        sid = params.get('sessionId')
+        if not sid or sid == getattr(self.cdp, 'session', None):
+            return
+        ttype = (params.get('targetInfo') or {}).get('type') or ''
+        self.child_sessions.add(sid)
+        if self.emulation:
+            apply_emulation(self.cdp, self.emulation, target_type=ttype, session_id=sid, async_send=True)
+        if ttype in ('iframe', 'page'):
+            self._send_child(sid, 'Target.setAutoAttach', autoAttach=True,
+                             waitForDebuggerOnStart=False, flatten=True)
+        if params.get('waitingForDebugger'):
+            self._send_child(sid, 'Runtime.runIfWaitingForDebugger')
+
     def handle(self, message):
+        method, p = message.get('method'), message.get('params', {})
+        if method == 'Target.attachedToTarget':
+            self._attach_child(p)
+            return False
+        if method == 'Target.detachedFromTarget':
+            self.child_sessions.discard(p.get('sessionId'))
+            return False
+        msg_sid = message.get('sessionId')
+        main_sid = getattr(self.cdp, 'session', None)
+        if msg_sid is not None and ((main_sid is not None and msg_sid != main_sid) or msg_sid in self.child_sessions):
+            return False
         if self.evaluation and message.get('id') == self.evaluation:
             return self.evaluated(message)
         if message.get('id') == self.navigation and ('error' in message or message['result'].get('errorText')):
             raise Stop('ERROR')
-        method, p = message.get('method'), message.get('params', {})
         if method in ('Network.loadingFinished', 'Network.loadingFailed'):
             self.requests.discard(p['requestId'])
         if method == 'Network.responseReceived' and not self.use_fetch:
@@ -501,6 +605,10 @@ class WebView:
             cdp.call('Page.addScriptToEvaluateOnNewDocument', source=OBSERVER, worldName='challenge-monitor')
         cdp.call('Page.setLifecycleEventsEnabled', enabled=True)
         self.frame = cdp.call('Page.getFrameTree')['frameTree']['frame']['id']
+        try:
+            cdp.call('Target.setAutoAttach', autoAttach=True, waitForDebuggerOnStart=False, flatten=True)
+        except RuntimeError:
+            pass
         if self.use_fetch:
             cdp.call('Fetch.enable', patterns=[dict(urlPattern='*', requestStage='Request')])
         nav = {'url': self.url}

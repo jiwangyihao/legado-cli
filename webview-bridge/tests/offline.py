@@ -271,14 +271,15 @@ class Offline(unittest.TestCase):
             env.update(extra)
         return env
 
-    def call(self, path='/', status='OK', env=None, allow_no_sandbox=True, proc_timeout=15, **options):
+    def call(self, path='/', status='OK', env=None, allow_no_sandbox=True, proc_timeout=15, expect_stderr=False, **options):
         with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1,
                               env=self._bridge_env(env, allow_no_sandbox=allow_no_sandbox)) as child:
             self.root = child.pid
             out, err = child.communicate(self.request(path, **options), timeout=proc_timeout)
             self.assertEqual(child.returncode, 0)
         self.clean()
-        self.assertFalse(err, 'unexpected stderr')
+        if not expect_stderr:
+            self.assertFalse(err, 'unexpected stderr')
         self.assertEqual(len(out.splitlines()), 1)
         reply = json.loads(out)
         diag = reply['diagnostics']
@@ -311,6 +312,8 @@ class Offline(unittest.TestCase):
                     self.assertIn(diag['display'].encode(), args)
                 else:
                     self.assertIn(b'--ozone-platform=x11', args)
+                    self.assertIn(b'--disable-blink-features=AutomationControlled', args)
+                    self.assertIn(('--user-agent=' + ua['effectiveUserAgent']).encode(), args)
             headers = self.requests[-1][1]
             expected = ua['effectiveUserAgent']
             if custom:
@@ -590,6 +593,105 @@ p.communicate(sys.stdin.buffer.readline())
         cookies = {c['name']: c['value'] for c in reply['cookies']}
         self.assertEqual(cookies.get('clearance'), self.secret)
         self.assertIn('wv)', reply['effectiveUserAgent'])
+
+    def test_cross_site_oopif_emulation_consistency(self):
+        display = self._start_test_xvfb()
+        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
+        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
+        oopif_data = {'headers': None, 'probe': None}
+        probe_ready = threading.Event()
+
+        class OopifHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                if self.path == '/main':
+                    body = (
+                        '<!doctype html><html><head><title>OOPMain</title></head><body>'
+                        f'<iframe src="http://localhost:{oopif_srv.server_port}/frame"></iframe>'
+                        '<div id="ok">READY</div></body></html>'
+                    )
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                elif self.path == '/frame':
+                    oopif_data['headers'] = {k.lower(): v for k, v in self.headers.items()}
+                    body = '''<!doctype html><html><body><script>
+                    (async () => {
+                      const hi = navigator.userAgentData
+                        ? await navigator.userAgentData.getHighEntropyValues(
+                            ['platform', 'platformVersion', 'model', 'fullVersionList', 'architecture', 'bitness'])
+                        : null;
+                      await fetch('/report', {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          ua: navigator.userAgent,
+                          platform: navigator.platform,
+                          touch: navigator.maxTouchPoints,
+                          lang: navigator.language,
+                          tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+                          webdriver: navigator.webdriver,
+                          hi,
+                        }),
+                      });
+                    })();
+                    </script></body></html>'''
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+            def do_POST(self):
+                n = int(self.headers.get('Content-Length', 0))
+                oopif_data['probe'] = json.loads(self.rfile.read(n))
+                self.send_response(200)
+                self.end_headers()
+                probe_ready.set()
+
+        main_srv = ThreadingHTTPServer(('127.0.0.1', 0), OopifHandler)
+        oopif_srv = ThreadingHTTPServer(('127.0.0.1', 0), OopifHandler)
+        for srv in (main_srv, oopif_srv):
+            threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+
+        reply = self.call(
+            '/main',
+            url=f'http://127.0.0.1:{main_srv.server_port}/main',
+            mode='live',
+            interactive=True,
+            budget=self.callback,
+            headers={'User-Agent': edg_ua},
+            delayTimeMs=1200,
+            timeoutMs=15000,
+            proc_timeout=22,
+            env=env,
+            expect_stderr=True,
+        )
+        self.assertTrue(probe_ready.wait(5), 'cross-site OOPIF probe did not arrive')
+        self.assertEqual(reply['effectiveUserAgent'], edg_ua)
+        hdrs = oopif_data['headers']
+        self.assertEqual(hdrs.get('user-agent'), edg_ua)
+        self.assertEqual(hdrs.get('sec-ch-ua-platform'), '"Android"')
+        self.assertEqual(hdrs.get('sec-ch-ua-mobile'), '?1')
+        self.assertIn('Microsoft Edge', hdrs.get('sec-ch-ua', ''))
+        self.assertNotIn(';q=0.9;q=0.9', hdrs.get('accept-language', ''))
+        probe = oopif_data['probe']
+        self.assertEqual(probe['ua'], edg_ua)
+        self.assertEqual(probe['platform'], 'Linux armv8l')
+        self.assertEqual(probe['touch'], 5)
+        self.assertEqual(probe['lang'], 'zh-CN')
+        self.assertEqual(probe['tz'], 'Asia/Shanghai')
+        self.assertIs(probe['webdriver'], False)
+        hi = probe['hi']
+        self.assertEqual(hi['platform'], 'Android')
+        self.assertEqual(hi['platformVersion'], '10.0.0')
+        self.assertIs(hi['mobile'], True)
+        self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, hi['brands'])
 
 
 
@@ -1053,5 +1155,154 @@ class CrossPlatformCompat(unittest.TestCase):
             wv.load()
         self.assertEqual(ctx.exception.status, 'CHALLENGE_REQUIRED')
         self.assertEqual(ctx.exception.signals, ['window_closed'])
+
+    def test_launch_user_agent_and_oopif_auto_attach_unit(self):
+        import runtime
+        import shutil
+        import tempfile
+        import webview
+        from gate import Stop
+        from unittest import mock
+
+        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
+
+        # 1. _launch_spec includes --user-agent and --disable-blink-features=AutomationControlled
+        #    without breaking desktop non-headless / no-disable-gpu guarantees.
+        with mock.patch.object(runtime.sys, 'platform', 'win32'), \
+             mock.patch.dict(os.environ, {'SYSTEMROOT': 'C:\\Windows'}, clear=True):
+            cmd, _, _ = runtime._launch_spec('C:\\Chrome\\chrome.exe', 'C:\\temp\\prof',
+                                             desktop={'kind': 'windows', 'display': 'desktop'},
+                                             user_agent=edg_ua)
+            self.assertIn(f'--user-agent={edg_ua}', cmd)
+            self.assertIn('--disable-blink-features=AutomationControlled', cmd)
+            self.assertNotIn('--disable-gpu', cmd)
+            self.assertNotIn('--enable-automation', cmd)
+
+        # 2. probe_browser_version parses POSIX --version and Windows versioned sibling dirs.
+        fake_proc = mock.MagicMock(returncode=0, stdout='Google Chrome for Testing 146.0.7680.178\n')
+        with mock.patch.object(runtime, '_is_windows', return_value=False), \
+             mock.patch.object(runtime.subprocess, 'run', return_value=fake_proc):
+            self.assertEqual(runtime.probe_browser_version('/usr/bin/chrome'), '146.0.7680.178')
+        tmp_win = Path(tempfile.mkdtemp(prefix='legado-win-ver-'))
+        self.addCleanup(lambda: shutil.rmtree(tmp_win, ignore_errors=True))
+        (tmp_win / '134.0.6998.89').mkdir()
+        (tmp_win / '146.0.7680.178').mkdir()
+        with mock.patch.object(runtime, '_is_windows', return_value=True), \
+             mock.patch.object(runtime, '_win_file_version', return_value=None):
+            self.assertEqual(runtime.probe_browser_version(tmp_win / 'chrome.exe'), '146.0.7680.178')
+
+        # 3. resolve_user_agent aligns missing UA to real host Chrome version and strips duplicate ;q=.
+        default_ua, chrome_v, android_v = webview.resolve_user_agent({'headers': {}}, '146.0.7680.178')
+        self.assertIn('; wv)', default_ua)
+        self.assertIn('Chrome/146.0.7680.178', default_ua)
+        self.assertEqual((chrome_v, android_v), ('146.0.7680.178', '14'))
+        self.assertEqual(webview._cdp_accept_language(None, 'zh-CN'), 'zh-CN,zh,en-US,en')
+        self.assertEqual(webview._cdp_accept_language('zh-CN,zh;q=0.9,en;q=0.8', 'zh-CN'), 'zh-CN,zh,en')
+
+        # 4. Target.setAutoAttach(flatten=True) syncs OOPIF, nested OOPIF, and worker targets
+        #    without Runtime.enable/Runtime.evaluate and isolates child Inspector.detached.
+        recorded = []
+        class OopifCdp:
+            def __init__(self):
+                self.target_id = 'main-t'
+                self.session = 'main-s'
+                self.events = []
+            def call(self, method, session_id=None, **params):
+                recorded.append(('call', session_id, method, params))
+                if method == 'Page.getFrameTree':
+                    return {'frameTree': {'frame': {'id': 'f1'}}}
+                if method == 'Target.getTargetInfo':
+                    return {'targetInfo': {'url': 'http://127.0.0.1:8000/ok', 'title': 'Books'}}
+                if method == 'DOM.getDocument':
+                    return {'root': {'nodeId': 1}}
+                if method == 'DOM.getOuterHTML':
+                    return {'outerHTML': '<html><body>OK</body></html>'}
+                if method == 'Network.getAllCookies':
+                    return {'cookies': [{'name': 'cf_clearance', 'value': 'v', 'domain': '127.0.0.1', 'path': '/'}]}
+                return {}
+            def send(self, method, session_id=None, **params):
+                recorded.append(('send', session_id, method, params))
+                return len(recorded)
+            def event(self, timeout):
+                if self.events:
+                    return self.events.pop(0)
+                if timeout:
+                    time.sleep(min(timeout, 0.4))
+                return None
+
+        cdp = OopifCdp()
+        resp = {'effectiveUserAgent': None, 'clientHints': {}, 'finalUrl': None,
+                'diagnostics': {'navigations': 0, 'admittedRequests': 0, 'blockedRequests': 0, 'redirectHops': 0}}
+        req = {'url': 'http://127.0.0.1:8000/start', 'mode': 'live', 'interactive': True, 'delayTimeMs': 100,
+               'headers': {'User-Agent': edg_ua},
+               'budget': {'admissionUrl': 'http://127.0.0.1:9000/admit', 'admissionToken': 'tok'}}
+        headers = webview.configure(cdp, req, resp, '146.0.7680.178')
+        cdp.events = [
+            {'method': 'Target.attachedToTarget', 'sessionId': 'main-s',
+             'params': {'sessionId': 'oopif-1', 'waitingForDebugger': False,
+                        'targetInfo': {'targetId': 't-if1', 'type': 'iframe', 'url': 'https://challenges.cloudflare.com/turnstile'}}},
+            {'method': 'Target.attachedToTarget', 'sessionId': 'oopif-1',
+             'params': {'sessionId': 'oopif-2', 'waitingForDebugger': False,
+                        'targetInfo': {'targetId': 't-if2', 'type': 'iframe', 'url': 'https://challenges.cloudflare.com/inner'}}},
+            {'method': 'Target.attachedToTarget', 'sessionId': 'oopif-2',
+             'params': {'sessionId': 'worker-1', 'waitingForDebugger': False,
+                        'targetInfo': {'targetId': 't-w1', 'type': 'worker', 'url': 'https://challenges.cloudflare.com/pow.js'}}},
+            {'method': 'Inspector.detached', 'sessionId': 'oopif-1', 'params': {'reason': 'target_closed'}},
+            {'method': 'Target.detachedFromTarget', 'sessionId': 'main-s', 'params': {'sessionId': 'oopif-1'}},
+            {'method': 'Network.responseReceived', 'sessionId': 'main-s',
+             'params': {'type': 'Document', 'frameId': 'f1', 'response': {'status': 200, 'url': 'http://127.0.0.1:8000/ok'}}},
+            {'method': 'Page.frameNavigated', 'sessionId': 'main-s',
+             'params': {'frame': {'id': 'f1', 'loaderId': 'L1', 'url': 'http://127.0.0.1:8000/ok'}}},
+            {'method': 'Page.lifecycleEvent', 'sessionId': 'main-s',
+             'params': {'name': 'load', 'loaderId': 'L1'}},
+        ]
+        wv = webview.WebView(cdp, req, resp, headers, deadline=time.monotonic() + 10)
+        wv.load()
+
+        # Main session enabled Target.setAutoAttach(flatten=True, waitForDebuggerOnStart=False)
+        self.assertIn(('call', None, 'Target.setAutoAttach',
+                       {'autoAttach': True, 'waitForDebuggerOnStart': False, 'flatten': True}), recorded)
+        # Both OOPIFs received matching Emulation overrides + recursive Target.setAutoAttach, no DeviceMetrics
+        for sid in ('oopif-1', 'oopif-2'):
+            sid_calls = {m: p for kind, s, m, p in recorded if kind == 'send' and s == sid}
+            self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['userAgent'], edg_ua)
+            self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['platform'], 'Linux armv8l')
+            self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['acceptLanguage'], 'zh-CN,zh,en-US,en')
+            self.assertEqual(sid_calls['Emulation.setUserAgentOverride']['userAgentMetadata']['platform'], 'Android')
+            self.assertEqual(sid_calls['Emulation.setTouchEmulationEnabled'], {'enabled': True, 'maxTouchPoints': 5})
+            self.assertEqual(sid_calls['Emulation.setTimezoneOverride'], {'timezoneId': 'Asia/Shanghai'})
+            self.assertEqual(sid_calls['Emulation.setLocaleOverride'], {'locale': 'zh-CN'})
+            self.assertEqual(sid_calls['Target.setAutoAttach'],
+                             {'autoAttach': True, 'waitForDebuggerOnStart': False, 'flatten': True})
+            self.assertNotIn('Emulation.setDeviceMetricsOverride', sid_calls)
+        # Worker received UA + timezone overrides, without page-only calls
+        w_calls = {m: p for kind, s, m, p in recorded if kind == 'send' and s == 'worker-1'}
+        self.assertEqual(w_calls['Emulation.setUserAgentOverride']['userAgent'], edg_ua)
+        self.assertEqual(w_calls['Emulation.setTimezoneOverride'], {'timezoneId': 'Asia/Shanghai'})
+        self.assertNotIn('Emulation.setDeviceMetricsOverride', w_calls)
+        self.assertNotIn('Emulation.setTouchEmulationEnabled', w_calls)
+        # Zero Runtime.* calls in live interactive mode
+        self.assertFalse(any(m.startswith('Runtime.') for _, _, m, _ in recorded))
+        # Main session Inspector.detached still aborts with window_closed
+        with self.assertRaises(Stop) as ctx:
+            wv.handle({'method': 'Inspector.detached', 'sessionId': 'main-s', 'params': {}})
+        self.assertEqual(ctx.exception.signals, ['window_closed'])
+
+        # 5. Browser.send routes explicit session_id while keeping Browser.* unscoped.
+        sent_payloads = []
+        class CapWs:
+            def send_text(self, text):
+                sent_payloads.append(json.loads(text))
+        b = object.__new__(runtime.Browser)
+        b.sequence = 0
+        b.session = 'main-s'
+        b.ws = CapWs()
+        b.send('Emulation.setUserAgentOverride', session_id='oopif-1', userAgent=edg_ua)
+        b.send('Page.enable')
+        b.send('Browser.close', session_id='oopif-1')
+        self.assertEqual(sent_payloads[0]['sessionId'], 'oopif-1')
+        self.assertEqual(sent_payloads[1]['sessionId'], 'main-s')
+        self.assertNotIn('sessionId', sent_payloads[2])
 if __name__ == '__main__':
     unittest.main(verbosity=2)

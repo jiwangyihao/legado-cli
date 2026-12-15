@@ -150,6 +150,61 @@ def find_browser():
     raise FileNotFoundError('Chromium/Chrome/Edge not found')
 
 
+def _win_file_version(binary):
+    try:
+        ver = ctypes.windll.version
+        path = str(binary)
+        size = ver.GetFileVersionInfoSizeW(path, None)
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not ver.GetFileVersionInfoW(path, 0, size, buf):
+            return None
+        ptr = ctypes.c_void_p()
+        length = ctypes.c_uint()
+        if not ver.VerQueryValueW(buf, '\\', ctypes.byref(ptr), ctypes.byref(length)):
+            return None
+        if not ptr.value or length.value < 16:
+            return None
+        sig, _, ms, ls = struct.unpack('<IIII', ctypes.string_at(ptr.value, 16))
+        if sig != 0xFEEF04BD:
+            return None
+        parts = (ms >> 16, ms & 0xFFFF, ls >> 16, ls & 0xFFFF)
+        return '.'.join(str(p) for p in parts) if any(parts) else None
+    except Exception:
+        return None
+
+
+def probe_browser_version(binary):
+    """Return host Chromium/Chrome/Edge version string before launch, or None."""
+    if _is_windows():
+        ver = _win_file_version(binary)
+        if ver:
+            return ver
+        try:
+            parent = Path(binary).parent
+            versions = []
+            for entry in parent.iterdir():
+                if entry.is_dir() and re.fullmatch(r'\d+\.\d+\.\d+\.\d+', entry.name):
+                    versions.append((tuple(int(p) for p in entry.name.split('.')), entry.name))
+            if versions:
+                return max(versions)[1]
+        except OSError:
+            pass
+        return None
+    try:
+        proc = subprocess.run([str(binary), '--version'], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=3)
+        if proc.returncode == 0 and proc.stdout:
+            m = re.search(r'(\d+\.\d+\.\d+\.\d+)', proc.stdout)
+            if m:
+                return m.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def prepare(parent):
     """Discover browser, detect desktop display, drop Linux root privileges without bwrap."""
     desktop = detect_desktop()
@@ -196,13 +251,16 @@ def _windows_env(profile_dir):
     return env
 
 
-def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
+def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False, user_agent=None):
     use_ws = _is_windows()
     chrome = [
         str(binary), '--remote-debugging-port=0' if use_ws else '--remote-debugging-pipe',
         f'--user-data-dir={profile_dir}',
         '--no-first-run', '--no-default-browser-check',
+        '--disable-blink-features=AutomationControlled',
     ]
+    if user_agent and str(user_agent).strip():
+        chrome.append(f'--user-agent={str(user_agent).strip()}')
     if desktop is None:
         chrome.extend([
             '--disable-extensions', '--disable-background-networking',
@@ -390,7 +448,7 @@ class _LocalCdpWebSocket:
 
 
 class Browser:
-    def __init__(self, binary, desktop=None, allow_no_sandbox=False):
+    def __init__(self, binary, desktop=None, allow_no_sandbox=False, user_agent=None):
         if allow_no_sandbox and not _is_windows() and hasattr(os, 'geteuid') and os.geteuid() == 0:
             raise SandboxRequired('refusing --no-sandbox as root')
         self.sequence = 0
@@ -409,7 +467,8 @@ class Browser:
             pass
         self.stderr_path = os.path.join(self.profile_dir, 'stderr.log')
         self._stderr_file = open(self.stderr_path, 'wb')
-        cmd, env, self.is_linux = _launch_spec(binary, self.profile_dir, desktop=desktop, no_sandbox=self.no_sandbox)
+        cmd, env, self.is_linux = _launch_spec(binary, self.profile_dir, desktop=desktop,
+                                               no_sandbox=self.no_sandbox, user_agent=user_agent)
         self.use_ws = _is_windows()
         if self.use_ws:
             flags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
@@ -557,11 +616,12 @@ class Browser:
             return True
         return self.proc.poll() is None
 
-    def send(self, method, **params):
+    def send(self, method, session_id=None, **params):
         self.sequence += 1
         data = {'id': self.sequence, 'method': method, 'params': params}
-        if self.session and not method.startswith('Browser.'):
-            data['sessionId'] = self.session
+        sid = self.session if session_id is None else session_id
+        if sid and not method.startswith('Browser.'):
+            data['sessionId'] = sid
         text = json.dumps(data, ensure_ascii=False)
         if self.ws is not None:
             self.ws.send_text(text)
@@ -595,8 +655,8 @@ class Browser:
             if not part:
                 raise EOFError('CDP')
             self.buffer.extend(part)
-    def call(self, method, **params):
-        seq = self.send(method, **params)
+    def call(self, method, session_id=None, **params):
+        seq = self.send(method, session_id=session_id, **params)
         while True:
             message = self._read()
             if message.get('id') == seq:

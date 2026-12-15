@@ -14,8 +14,8 @@ from urllib.parse import urlsplit
 import zlib
 
 from gate import RESTRICTED, Stop, origin
-from runtime import Browser, ParentGone, SandboxRequired, prepare
-from webview import WebView, configure
+from runtime import Browser, ParentGone, SandboxRequired, prepare, probe_browser_version
+from webview import WebView, configure, resolve_user_agent
 
 
 def _safe_url(raw):
@@ -130,7 +130,11 @@ def main():
             url = req.get('url') or req.get('baseUrl') or ''
             if req['op'] in ('health', 'getWebViewUA') or (url and origin(url)[1] in ('127.0.0.1', '::1')):
                 allow_no_sandbox = True
-        browser = Browser(binary, desktop=desktop if interactive else None, allow_no_sandbox=allow_no_sandbox)
+        launch_ua, _, _ = resolve_user_agent(req)
+        if not launch_ua:
+            launch_ua, _, _ = resolve_user_agent(req, probe_browser_version(binary))
+        browser = Browser(binary, desktop=desktop if interactive else None,
+                          allow_no_sandbox=allow_no_sandbox, user_agent=launch_ua)
         browser.deadline = deadline
         if timeout is not None:
             if hasattr(signal, 'setitimer') and hasattr(signal, 'ITIMER_REAL'):
