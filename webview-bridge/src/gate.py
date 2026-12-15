@@ -105,7 +105,8 @@ def _response(response, encoding, interactive=False):
     if textual:
         decode = codecs.getincrementaldecoder(response.headers.get_content_charset() or encoding)('replace')
     compression = (response.getheader('Content-Encoding') or 'identity').strip().lower() or 'identity'
-    inflate = None if compression == 'identity' else zlib.decompressobj({'gzip': 31, 'deflate': 15}[compression])
+    wbits = {'gzip': 31, 'deflate': 15}.get(compression)
+    inflate = None if wbits is None else zlib.decompressobj(wbits)
     data = bytearray()
     tail = ''
     # Don't wait for EOF or a full buffer after a challenge. Preserve split
@@ -123,7 +124,7 @@ def _response(response, encoding, interactive=False):
     if (inflate and not inflate.eof) or response.length:
         raise Stop('ERROR')
     headers = [{'name': k, 'value': v} for k, v in response.getheaders()
-               if k.lower() not in HOP_HEADERS and k.lower() != 'content-encoding']
+               if k.lower() not in HOP_HEADERS and not (inflate is not None and k.lower() == 'content-encoding')]
     return dict(responseCode=code, responseHeaders=headers, body=base64.b64encode(data).decode())
 
 
@@ -194,14 +195,16 @@ class Gate:
             data = b''.join(base64.b64decode(e['bytes']) for e in entries)
         else:
             data = request['postData'].encode() if 'postData' in request else None
-        conn, path = _connection(url, 120)
+        conn, path = _connection(url, 25)
         lease = self._admit(url, method, kind, redirect)
         self.stats['admittedRequests'] += 1
         self.stats['redirectHops'] += int(redirect)
         status = 0
         reason = None
+        req_headers = dict(headers)
+        req_headers['accept-encoding'] = 'gzip, deflate'
         try:
-            conn.request(method, path, data, headers)
+            conn.request(method, path, data, req_headers)
             with conn.getresponse() as response:
                 status = response.status
                 return _response(response, self.encoding, interactive=self.interactive)

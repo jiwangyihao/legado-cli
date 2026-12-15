@@ -453,6 +453,58 @@ class Browser:
                 or Path('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').exists()):
             raise SandboxRequired('browser sandbox unavailable')
 
+    def _focus_windows_browser(self, width=460, height=960):
+        if os.name != 'nt':
+            return
+        try:
+            user32 = ctypes.windll.user32
+            user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+            user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+            user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+            user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint
+            ]
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            wnd_enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+            matches = []
+
+            def _cb(hwnd, _lparam):
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(256)
+                user32.GetClassNameW(hwnd, cls_buf, 256)
+                if cls_buf.value != 'Chrome_WidgetWin_1':
+                    return True
+                wpid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+                if wpid.value == self.proc.pid:
+                    matches.append(hwnd)
+                return True
+
+            cb = wnd_enum_proc(_cb)
+            for _ in range(10):
+                matches.clear()
+                user32.EnumWindows(cb, 0)
+                if matches:
+                    break
+                time.sleep(0.05)
+            if not matches:
+                return
+            hwnd = matches[0]
+            sw = user32.GetSystemMetrics(0)
+            sh = user32.GetSystemMetrics(1)
+            w = min(width, sw) if sw > 0 else width
+            h = min(height, sh) if sh > 0 else height
+            x = max(0, (sw - w) // 2) if sw > 0 else 100
+            y = max(0, (sh - h) // 2) if sh > 0 else 50
+            user32.ShowWindow(hwnd, 9)
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-1), x, y, w, h, 0x0040)
+            user32.SetWindowPos(hwnd, ctypes.c_void_p(-2), x, y, w, h, 0x0040)
+            user32.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+
     def start(self, diagnostics):
         try:
             if self.use_ws:
@@ -493,6 +545,8 @@ class Browser:
             profileMode=oct(os.stat(self.profile_dir).st_mode & 0o777),
         )
         self.session = self.call('Target.attachToTarget', targetId=target, flatten=True)['sessionId']
+        if os.name == 'nt' and self.desktop is not None:
+            self._focus_windows_browser()
         return version['product'].split('/')[1]
 
     def send(self, method, **params):

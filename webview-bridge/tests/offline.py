@@ -776,5 +776,132 @@ class CrossPlatformCompat(unittest.TestCase):
         self.assertEqual(closed, [True])
         self.assertFalse(os.path.exists(b2.profile_dir))
 
+    def test_unknown_content_encoding_and_gate_headers_timeout(self):
+        import base64
+        import email.message
+        import gzip
+        import gate
+        from unittest import mock
+
+        class DummyResp:
+            def __init__(self, payload, encoding_hdr):
+                self.status = 200
+                self._chunks = [payload]
+                self.length = 0
+                self.headers = email.message.Message()
+                self.headers['Content-Type'] = 'text/plain; charset=utf-8'
+                if encoding_hdr:
+                    self.headers['Content-Encoding'] = encoding_hdr
+
+            def getheader(self, name, default=None):
+                return self.headers.get(name, default)
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def getheaders(self):
+                return list(self.headers.items())
+
+            def read1(self, _n):
+                return self._chunks.pop(0) if self._chunks else b''
+
+        for enc in ('br', 'zstd'):
+            raw = b'opaque-' + enc.encode()
+            out = gate._response(DummyResp(raw, enc), 'UTF-8', interactive=True)
+            self.assertEqual(base64.b64decode(out['body']), raw)
+            hdr_map = {h['name'].lower(): h['value'] for h in out['responseHeaders']}
+            self.assertEqual(hdr_map.get('content-encoding'), enc)
+
+        gz_out = gate._response(DummyResp(gzip.compress(b'hello-gz'), 'gzip'), 'UTF-8', interactive=True)
+        self.assertEqual(base64.b64decode(gz_out['body']), b'hello-gz')
+        self.assertNotIn('content-encoding', {h['name'].lower() for h in gz_out['responseHeaders']})
+
+        captured = {}
+        class DummyConn:
+            def request(self, method, path, body, headers):
+                captured['headers'] = dict(headers)
+            def getresponse(self):
+                resp = DummyResp(b'ok', None)
+                resp.__enter__ = lambda: resp
+                resp.__exit__ = lambda *a: False
+                return resp
+            def close(self):
+                pass
+
+        def fake_conn(url, timeout):
+            captured['timeout'] = timeout
+            return DummyConn(), '/ping'
+
+        g = gate.Gate({'mode': 'offline', 'allowedOrigins': ['http://127.0.0.1:8000'], 'interactive': True,
+                       'budget': {'remainingRequests': 5, 'minIntervalMs': 0}},
+                      {'admittedRequests': 0, 'redirectHops': 0})
+        with mock.patch.object(gate, '_connection', side_effect=fake_conn):
+            res = g.exchange({'url': 'http://127.0.0.1:8000/ping', 'method': 'GET'}, {'user-agent': 'UA'}, 'XHR', False)
+        self.assertEqual(res['responseCode'], 200)
+        self.assertEqual(captured['timeout'], 25)
+        self.assertEqual(captured['headers'].get('accept-encoding'), 'gzip, deflate')
+
+    def test_interactive_subrequest_error_keeps_window_alive(self):
+        import http.client
+        import runtime
+        import webview
+        from gate import Stop
+        from unittest import mock
+
+        calls = []
+        class DummyCdp:
+            def call(self, method, **params):
+                calls.append((method, params))
+                return {'cookies': []}
+
+        def make_wv(interactive, deadline):
+            resp = {'effectiveUserAgent': 'UA', 'clientHints': {}, 'finalUrl': None,
+                    'diagnostics': {'navigations': 0, 'admittedRequests': 0, 'blockedRequests': 0, 'redirectHops': 0}}
+            req = {'url': 'http://127.0.0.1:8000/start', 'mode': 'offline', 'allowedOrigins': ['http://127.0.0.1:8000'],
+                   'interactive': interactive, 'budget': {'remainingRequests': 5, 'minIntervalMs': 0}}
+            wv = webview.WebView(DummyCdp(), req, resp, {}, deadline=deadline)
+            wv.frame = 'frame-1'
+            wv.first = False
+            return wv
+
+        event = {'requestId': 'req-1', 'frameId': 'frame-1', 'resourceType': 'Fetch',
+                 'request': {'url': 'http://127.0.0.1:8000/cdn-cgi/challenge-platform/h/b/fo/1', 'method': 'POST', 'headers': {}}}
+
+        # 1. Interactive mode turns transient OSError/HTTPException/subrequest TimeoutError into Fetch.failRequest.
+        for exc in (OSError('reset'), http.client.RemoteDisconnected('closed'), TimeoutError('socket timeout')):
+            calls.clear()
+            wv = make_wv(True, time.monotonic() + 30.0)
+            with mock.patch.object(wv.gate, 'exchange', side_effect=exc):
+                finished = wv.paused(event)
+            self.assertFalse(finished)
+            self.assertIn(('Fetch.failRequest', {'requestId': 'req-1', 'errorReason': 'Failed'}), calls)
+
+        # 2. Interactive mode still propagates TimeoutError once overall session deadline has expired.
+        wv_expired = make_wv(True, time.monotonic() - 1.0)
+        with mock.patch.object(wv_expired.gate, 'exchange', side_effect=TimeoutError('deadline')), \
+             self.assertRaises(TimeoutError):
+            wv_expired.paused(event)
+
+        # 3. Interactive mode still propagates Stop (e.g. BUDGET_EXCEEDED).
+        wv_stop = make_wv(True, time.monotonic() + 30.0)
+        with mock.patch.object(wv_stop.gate, 'exchange', side_effect=Stop('BUDGET_EXCEEDED')), \
+             self.assertRaises(Stop):
+            wv_stop.paused(event)
+
+        # 4. Non-interactive mode keeps propagating OSError unchanged.
+        wv_nonint = make_wv(False, time.monotonic() + 30.0)
+        with mock.patch.object(wv_nonint.gate, 'exchange', side_effect=OSError('reset')), \
+             self.assertRaises(OSError):
+            wv_nonint.paused(event)
+
+        # 5. _focus_windows_browser is a safe no-op outside Windows and swallows ctypes errors.
+        b = object.__new__(runtime.Browser)
+        b.proc = mock.MagicMock(pid=12345)
+        b._focus_windows_browser()
+        with mock.patch.object(runtime.os, 'name', 'nt'):
+            b._focus_windows_browser()
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

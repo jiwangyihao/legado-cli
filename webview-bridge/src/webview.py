@@ -193,7 +193,20 @@ class WebView:
                 self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='BlockedByClient')
                 return False
             headers = self.outgoing(req, first)
-            reply = self.gate.exchange(req, headers, kind, bool(event.get('redirectedRequestId')))
+            try:
+                reply = self.gate.exchange(req, headers, kind, bool(event.get('redirectedRequestId')))
+            except Stop:
+                raise
+            except TimeoutError:
+                if not self.interactive or time.monotonic() >= self.deadline:
+                    raise
+                self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='Failed')
+                return False
+            except Exception:
+                if not self.interactive:
+                    raise
+                self.cdp.call('Fetch.failRequest', requestId=rid, errorReason='Failed')
+                return False
         if main:
             self.stats['navigations'] += 1
             self.result.update(httpStatus=reply['responseCode'], finalUrl=url)
