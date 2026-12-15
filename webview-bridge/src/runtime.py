@@ -208,6 +208,7 @@ def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
     if no_sandbox:
         chrome.append('--no-sandbox')
     if use_ws:
+        chrome.append('--do-not-de-elevate')
         if desktop is not None:
             chrome.append('--window-size=460,960')
         else:
@@ -430,7 +431,8 @@ class Browser:
                     return int(m.group(1)), m.group(2)
             except OSError:
                 pass
-            if self.proc.poll() is not None:
+            rc = self.proc.poll()
+            if rc is not None and rc != 0:
                 raise EOFError('CDP')
             time.sleep(0.05)
         raise TimeoutError()
@@ -552,6 +554,11 @@ class Browser:
         if hasattr(signal, 'SIGINT'):
             signal.signal(signal.SIGINT, signal.SIG_IGN)
         if self.ws is not None:
+            try:
+                self.send('Browser.close')
+                self.ws.recv_text(timeout=0.15)
+            except Exception:
+                pass
             self.ws.close()
             self.ws = None
         if _is_windows() or not hasattr(os, 'killpg') or not hasattr(signal, 'SIGKILL'):

@@ -614,9 +614,14 @@ class CrossPlatformCompat(unittest.TestCase):
             self.assertEqual(cmd[0], 'C:\\Chrome\\chrome.exe')
             self.assertNotIn('/bin/sh', cmd)
             self.assertIn('--remote-debugging-port=0', cmd)
+            self.assertIn('--do-not-de-elevate', cmd)
+            self.assertNotIn('--enable-automation', cmd)
             self.assertIn('--window-size=460,960', cmd)
             self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
             self.assertNotIn('LEGADO_CLI_CRED_COOKIE', env)
+            cmd_bg, _, _ = runtime._launch_spec('C:\\Chrome\\chrome.exe', 'C:\\temp\\prof', desktop=None)
+            self.assertIn('--do-not-de-elevate', cmd_bg)
+            self.assertIn('--enable-automation', cmd_bg)
 
         with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
              mock.patch.object(runtime.os, 'name', 'posix'), \
@@ -702,6 +707,74 @@ class CrossPlatformCompat(unittest.TestCase):
         reply = json.loads(ws.recv_text(timeout=5.0))
         self.assertEqual(reply['id'], 1)
         self.assertEqual(reply['result']['product'], 'Chrome/135.0.0.0')
+
+    def test_windows_handoff_exit_zero_and_cdp_browser_close(self):
+        import runtime
+        import shutil
+        import tempfile
+        from unittest import mock
+
+        # 1. Initial Chrome process exits with rc=0 (handoff) before DevToolsActivePort is written.
+        prof = tempfile.mkdtemp(prefix='legado-handoff-')
+        self.addCleanup(lambda: shutil.rmtree(prof, ignore_errors=True))
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = 0
+        b = object.__new__(runtime.Browser)
+        b.profile_dir = prof
+        b.stderr_path = os.path.join(prof, 'stderr.log')
+        b.proc = fake_proc
+        b.deadline = time.monotonic() + 3.0
+
+        def write_later():
+            time.sleep(0.08)
+            (Path(prof) / 'DevToolsActivePort').write_text('9222\n/devtools/browser/handoff\n')
+        t = threading.Thread(target=write_later, daemon=True)
+        t.start()
+        port, ws_path = b._wait_ws_endpoint()
+        t.join(timeout=2)
+        self.assertEqual((port, ws_path), (9222, '/devtools/browser/handoff'))
+
+        # 2. rc=0 with no DevToolsActivePort before deadline raises TimeoutError.
+        prof_to = tempfile.mkdtemp(prefix='legado-handoff-to-')
+        self.addCleanup(lambda: shutil.rmtree(prof_to, ignore_errors=True))
+        b.profile_dir = prof_to
+        b.stderr_path = os.path.join(prof_to, 'stderr.log')
+        b.deadline = time.monotonic() + 0.15
+        with self.assertRaises(TimeoutError):
+            b._wait_ws_endpoint()
+
+        # 3. Non-zero exit raises EOFError immediately.
+        fake_proc.poll.return_value = 1
+        b.deadline = time.monotonic() + 3.0
+        with self.assertRaises(EOFError):
+            b._wait_ws_endpoint()
+
+        # 4. Browser.close() sends CDP Browser.close before closing ws.
+        sent = []
+        closed = []
+        class DummyWs:
+            def send_text(self, text):
+                sent.append(json.loads(text))
+            def recv_text(self, timeout=None, deadline=None):
+                return None
+            def close(self):
+                closed.append(True)
+        b2 = object.__new__(runtime.Browser)
+        b2.sequence = 0
+        b2.session = 'sess-1'
+        b2.ws = DummyWs()
+        b2.proc = fake_proc
+        b2.proc.poll.return_value = 0
+        b2.proc.stdin = b2.proc.stdout = None
+        b2._stderr_file = None
+        b2.profile_dir = tempfile.mkdtemp(prefix='legado-close-ws-')
+        with mock.patch.object(runtime.sys, 'platform', 'win32'):
+            b2.close()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]['method'], 'Browser.close')
+        self.assertNotIn('sessionId', sent[0])
+        self.assertEqual(closed, [True])
+        self.assertFalse(os.path.exists(b2.profile_dir))
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
