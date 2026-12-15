@@ -283,6 +283,12 @@ class WebView:
         return False
 
     def document(self, allow_passive=False):
+        if not self.use_fetch:
+            try:
+                root = self.cdp.call('DOM.getDocument', depth=0)['root']
+                return self.cdp.call('DOM.getOuterHTML', nodeId=root['nodeId']).get('outerHTML') or ''
+            except RuntimeError:
+                return ''
         value = self.cdp.call('Runtime.evaluate', expression=OUTER_HTML, returnByValue=True)['result'].get('value') or ''
         if not self.interactive:
             detect(value, allow_passive=allow_passive)
@@ -290,13 +296,31 @@ class WebView:
 
     def evaluate(self):
         self.due = None
-        body = self.document(allow_passive=True)
         if self.interactive:
             url = self.result.get('finalUrl') or self.url
             status = self.result.get('httpStatus')
+            if not self.use_fetch:
+                if status in (401, 403, 407, 429):
+                    self.clear_since = None
+                    self.due = time.monotonic() + 0.35
+                    return False
+                try:
+                    info = self.cdp.call('Target.getTargetInfo', targetId=self.cdp.target_id).get('targetInfo') or {}
+                    if info.get('url'):
+                        url = info['url']
+                        self.result['finalUrl'] = url
+                    title = info.get('title') or ''
+                    if title and (re.search(r'(?i)just a moment|请稍候|請稍候|attention required|checking your browser', title)
+                                  or is_challenged(f'<title>{title}</title>', status, url)):
+                        self.clear_since = None
+                        self.due = time.monotonic() + 0.35
+                        return False
+                except RuntimeError:
+                    pass
+            body = self.document(allow_passive=True)
             if not body.strip() or is_challenged(body, status, url):
                 self.clear_since = None
-                self.due = time.monotonic() + 0.25
+                self.due = time.monotonic() + (0.35 if not self.use_fetch else 0.25)
                 return False
             now = time.monotonic()
             stable = max(0.35, min(self.delay, 1.5))
@@ -308,6 +332,7 @@ class WebView:
                 self.due = self.clear_since + stable
                 return False
         else:
+            body = self.document(allow_passive=True)
             passive = detect_passive(body)
             if passive:
                 self.passive_signals = passive
@@ -428,9 +453,10 @@ class WebView:
         origin(self.url)
         cdp.call('Page.enable')
         cdp.call('Network.enable')
-        cdp.call('Network.setBypassServiceWorker', bypass=True)
-        cdp.call('Network.setCacheDisabled', cacheDisabled=True)
-        cdp.call('Runtime.enable')
+        if self.use_fetch:
+            cdp.call('Network.setBypassServiceWorker', bypass=True)
+            cdp.call('Network.setCacheDisabled', cacheDisabled=True)
+            cdp.call('Runtime.enable')
         if self.interactive:
             cdp.call('Target.setDiscoverTargets', discover=True)
         else:

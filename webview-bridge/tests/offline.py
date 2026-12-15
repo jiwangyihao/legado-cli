@@ -615,14 +615,17 @@ class CrossPlatformCompat(unittest.TestCase):
             self.assertNotIn('/bin/sh', cmd)
             self.assertIn('--remote-debugging-port=0', cmd)
             self.assertIn('--do-not-de-elevate', cmd)
-            self.assertNotIn('--enable-automation', cmd)
+            for flag in ('--enable-automation', '--disable-gpu', '--disable-background-networking',
+                         '--disable-component-update', '--disable-sync', '--disable-dev-shm-usage', '--disable-extensions'):
+                self.assertNotIn(flag, cmd)
             self.assertIn('--window-size=480,920', cmd)
             self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
             self.assertNotIn('LEGADO_CLI_CRED_COOKIE', env)
             cmd_bg, _, _ = runtime._launch_spec('C:\\Chrome\\chrome.exe', 'C:\\temp\\prof', desktop=None)
             self.assertIn('--do-not-de-elevate', cmd_bg)
             self.assertIn('--enable-automation', cmd_bg)
-
+            self.assertIn('--disable-gpu', cmd_bg)
+            self.assertIn('--disable-background-networking', cmd_bg)
         with mock.patch.object(runtime.sys, 'platform', 'darwin'), \
              mock.patch.object(runtime.os, 'name', 'posix'), \
              mock.patch.dict(os.environ, {}, clear=True):
@@ -911,20 +914,30 @@ class CrossPlatformCompat(unittest.TestCase):
         calls = []
         class DummyCdp:
             def __init__(self):
+                self.target_id = 't1'
                 self.events = []
             def call(self, method, **params):
                 calls.append((method, params))
                 if method == 'Page.getFrameTree':
                     return {'frameTree': {'frame': {'id': 'f1'}}}
+                if method == 'Target.getTargetInfo':
+                    return {'targetInfo': {'url': 'http://127.0.0.1:8000/ok', 'title': 'Books'}}
+                if method == 'DOM.getDocument':
+                    return {'root': {'nodeId': 7}}
+                if method == 'DOM.getOuterHTML':
+                    return {'outerHTML': '<html><body><a href="/book">Done</a></body></html>'}
                 if method == 'Network.getAllCookies':
-                    return {'cookies': []}
+                    return {'cookies': [{'name': 'cf_clearance', 'value': 'tok', 'domain': '127.0.0.1', 'path': '/'}]}
                 return {}
             def send(self, method, **params):
                 calls.append(('send:' + method, params))
                 return 1
             def event(self, timeout):
-                return self.events.pop(0) if self.events else None
-
+                if self.events:
+                    return self.events.pop(0)
+                if timeout:
+                    time.sleep(min(timeout, 0.4))
+                return None
         edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
                   'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
         resp = {}
@@ -956,24 +969,35 @@ class CrossPlatformCompat(unittest.TestCase):
         self.assertEqual(meta2['platformVersion'], '14.0.0')
         self.assertIn({'brand': 'Android WebView', 'version': '158'}, meta2['brands'])
 
-        # 3. Live interactive skips Fetch.enable, tracks Document status passively, and allows WebSockets.
+        # 3. Live interactive load() uses zero Runtime.enable/evaluate, zero Fetch.enable, zero CacheDisabled.
         calls.clear()
         cdp = DummyCdp()
+        cdp.events = [
+            {'method': 'Network.responseReceived',
+             'params': {'type': 'Document', 'frameId': 'f1', 'response': {'status': 200, 'url': 'http://127.0.0.1:8000/ok'}}},
+            {'method': 'Page.frameNavigated',
+             'params': {'frame': {'id': 'f1', 'loaderId': 'L1', 'url': 'http://127.0.0.1:8000/ok'}}},
+            {'method': 'Page.lifecycleEvent',
+             'params': {'name': 'load', 'loaderId': 'L1'}},
+        ]
         r_live = {'effectiveUserAgent': edg_ua, 'clientHints': {}, 'finalUrl': None,
                   'diagnostics': {'navigations': 0, 'admittedRequests': 0, 'blockedRequests': 0, 'redirectHops': 0}}
-        req_live = {'url': 'http://127.0.0.1:8000/start', 'mode': 'live', 'interactive': True,
+        req_live = {'url': 'http://127.0.0.1:8000/start', 'mode': 'live', 'interactive': True, 'delayTimeMs': 100,
                     'budget': {'admissionUrl': 'http://127.0.0.1:9000/admit', 'admissionToken': 'tok'}}
         wv_live = webview.WebView(cdp, req_live, r_live, {'referer': 'http://127.0.0.1:8000/'}, deadline=time.monotonic() + 10)
         self.assertFalse(wv_live.use_fetch)
-        wv_live.frame = 'f1'
-        wv_live.navigation = 1
-        wv_live.handle({'method': 'Network.responseReceived',
-                        'params': {'type': 'Document', 'frameId': 'f1',
-                                   'response': {'status': 200, 'url': 'http://127.0.0.1:8000/ok'}}})
+        wv_live.load()
+        methods = [m for m, _ in calls]
+        for forbidden in ('Runtime.enable', 'Runtime.evaluate', 'send:Runtime.evaluate',
+                          'Fetch.enable', 'Network.setCacheDisabled', 'Network.setBypassServiceWorker'):
+            self.assertNotIn(forbidden, methods)
+        self.assertIn('Target.getTargetInfo', methods)
+        self.assertIn('DOM.getDocument', methods)
+        self.assertIn('DOM.getOuterHTML', methods)
         self.assertEqual(r_live['httpStatus'], 200)
         self.assertEqual(r_live['finalUrl'], 'http://127.0.0.1:8000/ok')
-        self.assertEqual(r_live['diagnostics']['navigations'], 1)
-        # WebSocket creation is not blocked in live mode, but remains blocked in offline mode.
+        self.assertIn('Done', r_live['body'])
+        self.assertEqual(r_live['cookies'][0]['name'], 'cf_clearance')
         self.assertFalse(wv_live.handle({'method': 'Network.webSocketCreated', 'params': {}}))
         req_off = {'url': 'http://127.0.0.1:8000/start', 'mode': 'offline', 'allowedOrigins': ['http://127.0.0.1:8000'],
                    'interactive': True}
@@ -982,6 +1006,5 @@ class CrossPlatformCompat(unittest.TestCase):
         self.assertTrue(wv_off.use_fetch)
         with self.assertRaises(Stop):
             wv_off.handle({'method': 'Network.webSocketCreated', 'params': {}})
-
 if __name__ == '__main__':
     unittest.main(verbosity=2)

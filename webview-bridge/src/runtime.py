@@ -201,10 +201,14 @@ def _launch_spec(binary, profile_dir, desktop=None, no_sandbox=False):
     chrome = [
         str(binary), '--remote-debugging-port=0' if use_ws else '--remote-debugging-pipe',
         f'--user-data-dir={profile_dir}',
-        '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-        '--disable-background-networking', '--disable-component-update', '--disable-sync',
-        '--disable-dev-shm-usage', '--disable-gpu',
+        '--no-first-run', '--no-default-browser-check',
     ]
+    if desktop is None:
+        chrome.extend([
+            '--disable-extensions', '--disable-background-networking',
+            '--disable-component-update', '--disable-sync',
+            '--disable-dev-shm-usage', '--disable-gpu',
+        ])
     if no_sandbox:
         chrome.append('--no-sandbox')
     if use_ws:
