@@ -1083,11 +1083,24 @@ class CrossPlatformCompat(unittest.TestCase):
             def read1(self, _n):
                 return self._chunks.pop(0) if self._chunks else b''
 
-        split = DummyResp(b'', None)
-        split._chunks = [chunk.encode() for chunk in BOOK_PAGE.partition('width=')]
-        split._chunks.append(b'<p>Next</p>')
-        response = gate._response(split, 'UTF-8')
-        self.assertEqual(base64.b64decode(response['body']).decode(), BOOK_PAGE + '<p>Next</p>')
+        for cut in ('recaptcha', 'api2/af', 'width='):
+            split = DummyResp(b'', None)
+            split._chunks = [chunk.encode() for chunk in BOOK_PAGE.partition(cut)]
+            split._chunks.append(b'<p>Next</p>')
+            response = gate._response(split, 'UTF-8')
+            self.assertEqual(base64.b64decode(response['body']).decode(), BOOK_PAGE + '<p>Next</p>')
+
+        class StalledFrame(DummyResp):
+            def read1(self, n):
+                if not self._chunks:
+                    raise AssertionError('waiting for EOF after a clear challenge')
+                return super().read1(n)
+
+        for tag in ('<iframe src="/recaptcha/api2/anchor"', '<iframe src="/recaptcha/api2/bframe"',
+                    '<iframe class="g-recaptcha"', '<iframe src="/recaptcha/api2/aframe" class="cf-turnstile"'):
+            with self.subTest(tag=tag), self.assertRaises(gate.Stop) as stopped:
+                gate._response(StalledFrame(tag.encode(), None), 'UTF-8')
+            self.assertEqual(stopped.exception.status, 'CHALLENGE_REQUIRED')
 
         for enc in ('br', 'zstd'):
             raw = b'opaque-' + enc.encode()

@@ -37,11 +37,18 @@ PATTERNS = PASSIVE_PATTERNS + INTERACTIVE_PATTERNS
 # widgets must still be screened. The DOM observer uses this same expression.
 _ATTRS = r'''(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'<>]+))?)*?'''
 _ZERO = r'''\s*=\s*(?:"0"|'0'|0)(?=[\s/>])'''
+_SRC = rf'''{_ATTRS}\s+src\s*=\s*["']?'''
+_RECAPTCHA = r'(?:(?:https?:)?//(?:www\.)?(?:google\.com|recaptcha\.net))?/recaptcha'
+_AFRAME = rf'''{_RECAPTCHA}/(?:[\w.-]+/)+aframe(?=[?#"'\s>])'''
 BACKGROUND_AFRAME = re.compile(
-    rf'(<iframe(?={_ATTRS}\s+width{_ZERO})(?={_ATTRS}\s+height{_ZERO})'
-    rf'''{_ATTRS}\s+src\s*=\s*["']?)(?:(?:https?:)?//(?:www\.)?(?:google\.com|recaptcha\.net))?'''
-    r'''/recaptcha/(?:[\w.-]+/)+aframe(?=[?#"'\s>])''', re.I)
+    rf'(<iframe(?={_ATTRS}\s+width{_ZERO})(?={_ATTRS}\s+height{_ZERO}){_SRC}){_AFRAME}', re.I)
 _OPEN_IFRAME = re.compile(r'<iframe\s[^<>]*\Z', re.I)
+# While a tag is arriving, defer only a possible background src. Other markers
+# (including a complete anchor/bframe URL) must stop a stalled stream immediately.
+_PENDING_AFRAME = re.compile(
+    rf'''(<iframe(?!{_ATTRS}\s+(?:width|height)\s*=\s*["']?[1-9]){_SRC})'''
+    rf'''(?:{_AFRAME}|{_RECAPTCHA}(?=(?:/(?!anchor\b|bframe\b)[\w.-]*)*\Z)'''
+    r'''|(?:https?:)?//(?:www\.)?recaptcha(?=[.\w-]*(?:/\w*)?\Z))''', re.I)
 RESTRICTED_STATUSES = (401, 403, 407, 429)
 LOGIN_LOCATION = re.compile(r'(?:^|/)(?:login|signin|sign-in|log-in)(?:[./?#;]|$)', re.I)
 LOGIN_WALL = re.compile(
@@ -155,7 +162,7 @@ def _response(response, encoding, interactive=False):
             frame = _OPEN_IFRAME.search(text, max(0, len(text) - 4096))
             if frame:
                 tail = frame[0]
-                text = text[:frame.start()]
+                text = text[:frame.start()] + _PENDING_AFRAME.sub(r'\1', tail)
             else:
                 text = _challenge_text(text)
                 tail = text[-128:]
