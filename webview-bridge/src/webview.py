@@ -6,7 +6,8 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, is_challenged, is_transient_error_page, origin)
+from gate import (BACKGROUND_AFRAME, Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop,
+                  detect, detect_passive, is_challenged, is_transient_error_page, origin)
 
 
 OUTER_HTML = 'document.documentElement ? document.documentElement.outerHTML : ""'
@@ -191,8 +192,9 @@ def _cookie(c):
 # access to the admission token. Send only a constant signal name to the host.
 OBSERVER = '''(() => {
   const signals = Object.entries(%s).map(([name, src]) => [name, new RegExp(src, 'i')]);
+  const backgroundFrame = new RegExp(%s, 'gi');
   const check = node => {
-    const text = node.outerHTML || node.textContent || '';
+    const text = (node.outerHTML || node.textContent || '').replace(backgroundFrame, '$1');
     for (const [name, re] of signals) if (re.test(text)) { reportChallenge(name); break; }
   };
   new MutationObserver(changes => {
@@ -201,7 +203,7 @@ OBSERVER = '''(() => {
       else check(m.target);
     }
   }).observe(document, {childList: true, subtree: true, attributes: true, characterData: true});
-})();''' % json.dumps(INTERACTIVE_CHALLENGE_SIGNALS)
+})();''' % (json.dumps(INTERACTIVE_CHALLENGE_SIGNALS), json.dumps(BACKGROUND_AFRAME.pattern))
 
 
 class RequestPairing:

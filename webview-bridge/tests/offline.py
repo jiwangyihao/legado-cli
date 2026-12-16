@@ -26,6 +26,8 @@ PROBE = '''({ua:navigator.userAgent, width:innerWidth,height:innerHeight,dpr:dev
  platform:navigator.userAgentData.platform})'''
 TRIPWIRE = '<button onclick="fetch(\'/clicked\')">continue</button><script>fetch("/after")</script>'
 WEB_JS = 'fetch("/webjs").then(()=>"executed")'
+AFRAME = '<iframe src="https://www.google.com/recaptcha/api2/aframe" width="0" height="0"></iframe>'
+BOOK_PAGE = '<title>Search results</title><article>Chapter one</article>' + AFRAME
 
 
 class RequestOrder(unittest.TestCase):
@@ -179,6 +181,8 @@ class Local(BaseHTTPRequestHandler):
         if path == '/passive-stuck':
             return self.send('<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
                              '<button onclick="fetch(\'/clicked\')">click</button>')
+        if path == '/books':
+            return self.send(BOOK_PAGE, Content_Security_Policy="frame-src 'none'")
         if path == '/captcha-form':
             case.arrived.set()
             return self.send('<html><body><p>请输入图片中的验证码</p>'
@@ -406,6 +410,21 @@ class Offline(unittest.TestCase):
         self.call(status='OFFLINE_BLOCKED', html='<img src="http://forbidden.invalid/image">')
         self.assertEqual(self.wire(), ['/external', '/redirect-out'])
         self.assertEqual(sum(e[0] == 'admit' for e in self.events), 1)
+
+    def test_background_frame_allows_interactive_completion(self):
+        import tempfile
+        # Exercise the streaming gate and DOM observer, then the interactive stability check.
+        self.assertIn(AFRAME, self.call('/books')['body'])
+        with tempfile.TemporaryDirectory() as td:
+            log = Path(td) / 'events.jsonl'
+            env = {'LEGADO_TEST_DESKTOP_DISPLAY': self._start_test_xvfb(), 'LEGADO_EVENT_LOG': str(log)}
+            reply = self.call('/books', interactive=True, env=env, expect_stderr=True)
+            events = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(reply['httpStatus'], 200)
+        self.assertIn('Chapter one', reply['body'])
+        self.assertIn(AFRAME, reply['body'])
+        self.assertEqual([e['httpStatus'] for e in events if e['event'] == 'verification_passed'], [200])
+        self.assertEqual(self.wire(), ['/books', '/books'])
 
     def test_challenge_immediate_no_click_or_js(self):
         for path in ('/human', '/403', '/429', '/child', '/dynamic'):
@@ -831,6 +850,23 @@ p.communicate(sys.stdin.buffer.readline())
 
 
 class CrossPlatformCompat(unittest.TestCase):
+    def test_background_frame_does_not_hide_challenges(self):
+        import gate
+        self.assertFalse(gate.is_challenged(BOOK_PAGE, 200))
+        self.assertFalse(gate.is_challenged("<IFRAME height=0 src='/recaptcha/enterprise/aframe?a=1' width='0'>", 200))
+        for status in (401, 403, 407, 429):
+            self.assertTrue(gate.is_challenged(BOOK_PAGE, status))
+        for marker in ('<div class="g-recaptcha"></div>', AFRAME.replace('aframe', 'anchor'),
+                       AFRAME.replace('aframe', 'bframe'), AFRAME.replace('width="0"', 'width="300"'),
+                       AFRAME.replace('height=', 'data-height='), AFRAME.replace('<iframe', '<iframe class="g-recaptcha"'),
+                       '<div class="h-captcha">', '<div class="cf-turnstile">', '<form action="/captcha">',
+                       '搜索验证', '请输入图片中的验证码', '滑块验证', 'geetest'):
+            with self.subTest(marker=marker):
+                self.assertTrue(gate.is_challenged(BOOK_PAGE + marker, 200))
+                with self.assertRaises(gate.Stop) as stopped:
+                    gate.detect(BOOK_PAGE + marker, 200, allow_passive=True)
+                self.assertEqual(stopped.exception.status, 'CHALLENGE_REQUIRED')
+
     def test_windows_and_darwin_desktop_and_launch_spec(self):
         import runtime
         import webview
@@ -1046,6 +1082,12 @@ class CrossPlatformCompat(unittest.TestCase):
 
             def read1(self, _n):
                 return self._chunks.pop(0) if self._chunks else b''
+
+        split = DummyResp(b'', None)
+        split._chunks = [chunk.encode() for chunk in BOOK_PAGE.partition('width=')]
+        split._chunks.append(b'<p>Next</p>')
+        response = gate._response(split, 'UTF-8')
+        self.assertEqual(base64.b64decode(response['body']).decode(), BOOK_PAGE + '<p>Next</p>')
 
         for enc in ('br', 'zstd'):
             raw = b'opaque-' + enc.encode()

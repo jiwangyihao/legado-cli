@@ -25,6 +25,22 @@ class KernelTest {
         assertEquals("Title", rule.setContent("""{"title":"Title"}""").getString("$.title"))
         assertEquals(listOf("id=23", "23"), AnalyzeByRegex.getElement("id=23", arrayOf("id=([0-9]+)")))
     }
+    @Test fun backgroundFrameDoesNotHideChallenges() {
+        val budget = Budget(Options(arrayOf("replay", "source.json")))
+        val frame = """<iframe src="https://www.google.com/recaptcha/api2/aframe" width="0" height="0"></iframe>"""
+        val page = "<article>Chapter one</article>" + frame
+        assertNull(budget.checkRestricted(200, page))
+        assertNull(budget.checkRestricted(200, "<IFRAME height=0 src='/recaptcha/enterprise/aframe?a=1' width='0'>"))
+        for (status in listOf(401, 403, 407, 429)) assertNotNull(budget.checkRestricted(status, page))
+        assertEquals("CHALLENGE_REQUIRED", budget.checkRestricted(200, page, challenge = true))
+        for (marker in listOf("<div class='g-recaptcha'>", frame.replace("aframe", "anchor"),
+            frame.replace("aframe", "bframe"), frame.replace("width=\"0\"", "width=\"300\""),
+            frame.replace("height=", "data-height="), frame.replace("<iframe", "<iframe class='g-recaptcha'"),
+            "<div class='h-captcha'>", "<div class='cf-turnstile'>", "<form action='/captcha'>",
+            "搜索验证", "请输入图片中的验证码", "滑块验证", "geetest")) {
+            assertEquals("CHALLENGE_REQUIRED", budget.checkRestricted(200, page + marker), marker)
+        }
+    }
     @Test fun syntheticFont() {
         val bytes = triangleFont()
         val independent = Font.createFont(Font.TRUETYPE_FONT, bytes.inputStream())

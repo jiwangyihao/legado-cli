@@ -179,7 +179,14 @@ class SiteLocks(private val interval: Int, private val timeout: Int) {
 val restrictedStatuses = setOf(401,403,407,429)
 val loginLocation = Regex("""(?i)(?:^|/)(?:login|signin|sign-in|log-in|passport/login)(?:[./?#;]|$)""")
 val passiveWaitPattern = Regex("""(?i)_cf_chl_opt|challenges\.css|cdn-cgi/challenge-platform|just a moment\s*(?:\.{3}|…)|\bno-js\b|somework(?:[.\w-]*\.js)?""")
-val interactiveChallengePattern = Regex("""(?i)turnstile|challenges\.cloudflare\.com|captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge""")
+val interactiveChallengePattern = Regex("""(?i)turnstile|challenges\.cloudflare\.com|captcha|geetest|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge""")
+// As in gate.py, mask only the 0x0 background frame URL, not the rest of the tag.
+private const val frameAttrs = """(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'<>]+))?)*?"""
+private const val zeroSize = """\s*=\s*(?:"0"|'0'|0)(?=[\s/>])"""
+private val backgroundAframe = Regex(
+    """(?i)(<iframe(?=$frameAttrs\s+width$zeroSize)(?=$frameAttrs\s+height$zeroSize)""" +
+    """$frameAttrs\s+src\s*=\s*["']?)(?:(?:https?:)?//(?:www\.)?(?:google\.com|recaptcha\.net))?""" +
+    """/recaptcha/(?:[\w.-]+/)+aframe(?=[?#"'\s>])""")
 val restrictedPattern = Regex("""(?is)<title[^>]*>\s*(?:403|429|access denied|forbidden|too many requests|(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|<input\b[^>]{0,512}\btype\s*=\s*["']?password\b|(?:请|請|必须|必須|需要|需)(?:先)?(?:登录|登入|登錄)|login required|(?:log in|sign in) to (?:continue|read|view)|error\s*(?:code)?\s*[:：]?\s*1015|^\s*(?:403 forbidden|429 too many requests|too many requests|访问过于频繁|请求过于频繁)\s*$""")
 class Budget(val args: Options) {
     val max = args.number("max-requests",10,1)
@@ -193,7 +200,8 @@ class Budget(val args: Options) {
     private fun inc(key: String) { counts[key] = (counts[key] as Int) + 1 }
     private fun reject(code: String): Nothing = Guard.abort(Stop(code,4))
     fun checkRestricted(status: Int, text: String = "", challenge: Boolean = false, allowPassive: Boolean = !args.anonymous): String? {
-        if (challenge || interactiveChallengePattern.containsMatchIn(text)) return "CHALLENGE_REQUIRED"
+        val screened = if (status !in restrictedStatuses && "/aframe" in text) backgroundAframe.replace(text, "\$1") else text
+        if (challenge || interactiveChallengePattern.containsMatchIn(screened)) return "CHALLENGE_REQUIRED"
         if (status in restrictedStatuses || restrictedPattern.containsMatchIn(text)) return "RESTRICTED_RESPONSE"
         if (!allowPassive && passiveWaitPattern.containsMatchIn(text)) return "CHALLENGE_REQUIRED"
         return null

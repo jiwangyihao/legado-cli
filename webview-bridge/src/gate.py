@@ -27,12 +27,22 @@ PASSIVE_WAIT_SIGNALS = {
 }
 INTERACTIVE_CHALLENGE_SIGNALS = {
     'turnstile': r'turnstile|challenges\.cloudflare\.com',
-    'captcha': r'captcha|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge',
+    'captcha': r'captcha|geetest|人[机機][验驗][证證]|滑[块塊][验驗][证證]|搜[索尋][验驗][证證]|请输入图片中的验证码|请完成安全验证|verify (?:that )?you are human|search_challenge',
 }
 SIGNALS = {**PASSIVE_WAIT_SIGNALS, **INTERACTIVE_CHALLENGE_SIGNALS}
 PASSIVE_PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in PASSIVE_WAIT_SIGNALS.items()]
 INTERACTIVE_PATTERNS = [(name, re.compile(pattern, re.I)) for name, pattern in INTERACTIVE_CHALLENGE_SIGNALS.items()]
 PATTERNS = PASSIVE_PATTERNS + INTERACTIVE_PATTERNS
+# Mask only the background URL. Other attributes, query parameters and nearby
+# widgets must still be screened. The DOM observer uses this same expression.
+_ATTRS = r'''(?:\s+[^\s"'<>/=]+(?:\s*=\s*(?:"[^"<>]*"|'[^'<>]*'|[^\s"'<>]+))?)*?'''
+_ZERO = r'''\s*=\s*(?:"0"|'0'|0)(?=[\s/>])'''
+BACKGROUND_AFRAME = re.compile(
+    rf'(<iframe(?={_ATTRS}\s+width{_ZERO})(?={_ATTRS}\s+height{_ZERO})'
+    rf'''{_ATTRS}\s+src\s*=\s*["']?)(?:(?:https?:)?//(?:www\.)?(?:google\.com|recaptcha\.net))?'''
+    r'''/recaptcha/(?:[\w.-]+/)+aframe(?=[?#"'\s>])''', re.I)
+_OPEN_IFRAME = re.compile(r'<iframe\s[^<>]*\Z', re.I)
+RESTRICTED_STATUSES = (401, 403, 407, 429)
 LOGIN_LOCATION = re.compile(r'(?:^|/)(?:login|signin|sign-in|log-in)(?:[./?#;]|$)', re.I)
 LOGIN_WALL = re.compile(
     r'<title[^>]*>\s*(?:(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|'
@@ -55,12 +65,18 @@ def detect_passive(text):
     return [key for key, pattern in PASSIVE_PATTERNS if pattern.search(text)]
 
 
-def detect_interactive(text):
+def _challenge_text(text):
+    return BACKGROUND_AFRAME.sub(r'\1', text) if '/aframe' in text else text
+
+
+def detect_interactive(text, status=None):
+    if status not in RESTRICTED_STATUSES:
+        text = _challenge_text(text)
     return [key for key, pattern in INTERACTIVE_PATTERNS if pattern.search(text)]
 
 
 def is_challenged(text, status=None, url=''):
-    if status in (401, 403, 407, 429):
+    if status in RESTRICTED_STATUSES:
         return True
     if url and LOGIN_LOCATION.search(url):
         return True
@@ -80,7 +96,7 @@ def is_transient_error_page(text, status=None, url=''):
 
 
 def detect(text, status=None, allow_passive=False):
-    interactive = detect_interactive(text)
+    interactive = detect_interactive(text, status)
     if interactive:
         signals = interactive + [key for key in detect_passive(text) if key not in interactive]
         raise Stop('CHALLENGE_REQUIRED', *signals, http_status=status)
@@ -134,9 +150,19 @@ def _response(response, encoding, interactive=False):
             raise Stop('ERROR')
         if textual:
             text = tail + decode.decode(chunk)
+            # Dimensions can follow src in the next chunk. Hold only a bounded
+            # incomplete opening tag, and never re-scan a truncated background URL.
+            frame = _OPEN_IFRAME.search(text, max(0, len(text) - 4096))
+            if frame:
+                tail = frame[0]
+                text = text[:frame.start()]
+            else:
+                text = _challenge_text(text)
+                tail = text[-128:]
             detect(text, code, allow_passive=True)
-            tail = text[-128:]
         data.extend(chunk)
+    if textual and tail:
+        detect(tail, code, allow_passive=True)
     if (inflate and not inflate.eof) or response.length:
         raise Stop('ERROR')
     headers = [{'name': k, 'value': v} for k, v in response.getheaders()
