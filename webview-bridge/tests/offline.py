@@ -509,7 +509,18 @@ p.communicate(sys.stdin.buffer.readline())
                 continue
             proc = subprocess.Popen(['Xvfb', f':{num}', '-screen', '0', '800x1000x24', '-ac', '-nolisten', 'tcp'],
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            self.addCleanup(lambda p=proc: (p.kill(), p.wait()))
+            def _stop_xvfb(p=proc, s=sock):
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                try:
+                    os.unlink(s)
+                except OSError:
+                    pass
+            self.addCleanup(_stop_xvfb)
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:
                 if os.path.exists(sock):
@@ -700,6 +711,123 @@ p.communicate(sys.stdin.buffer.readline())
         self.assertEqual(hi['platformVersion'], '10.0.0')
         self.assertIs(hi['mobile'], True)
         self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, hi['brands'])
+
+    def test_interactive_523_stays_open_until_recovery(self):
+        import tempfile
+        display = self._start_test_xvfb()
+        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
+        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
+                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
+        hits = {'n': 0}
+
+        class RecoveryHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                hits['n'] += 1
+                if hits['n'] == 1:
+                    body = ('<!doctype html><html><head><title>www.bilinovel.com</title>'
+                            '<meta http-equiv="refresh" content="2"></head><body>'
+                            '<div id="cf-error-details">Error 523 Origin is unreachable</div></body></html>')
+                    self.send_response(523)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.send_header('Set-Cookie', 'cf_clearance=cf_ok_523; Path=/')
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+                else:
+                    body = '<!doctype html><html><head><title>Search Ready</title></head><body><div id="ok">RECOVERED</div></body></html>'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'text/html; charset=utf-8')
+                    self.end_headers()
+                    self.wfile.write(body.encode())
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), RecoveryHandler)
+        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+
+        with tempfile.TemporaryDirectory() as td:
+            ev_path = os.path.join(td, 'events.jsonl')
+            env['LEGADO_EVENT_LOG'] = ev_path
+            reply = self.call(
+                '/search',
+                url=f'http://127.0.0.1:{srv.server_port}/search',
+                mode='live',
+                interactive=True,
+                budget=self.callback,
+                headers={'User-Agent': edg_ua},
+                delayTimeMs=400,
+                timeoutMs=15000,
+                proc_timeout=22,
+                env=env,
+                expect_stderr=True,
+            )
+            with open(ev_path, 'r', encoding='utf-8') as fh:
+                events = [json.loads(ln) for ln in fh if ln.strip()]
+        self.assertGreaterEqual(hits['n'], 2)
+        self.assertEqual(reply['httpStatus'], 200)
+        self.assertIn('RECOVERED', reply['body'])
+        self.assertEqual(reply['effectiveUserAgent'], edg_ua)
+        cookies = {c['name']: c['value'] for c in reply['cookies']}
+        self.assertEqual(cookies.get('cf_clearance'), 'cf_ok_523')
+        nav_523 = [e for e in events if e.get('event') == 'nav_state' and e.get('httpStatus') == 523]
+        self.assertTrue(nav_523 and nav_523[0].get('transientError') is True)
+        passed = [e for e in events if e.get('event') == 'verification_passed']
+        self.assertEqual(len(passed), 1)
+        self.assertEqual(passed[0].get('httpStatus'), 200)
+
+    def test_interactive_waits_on_523_and_error_pages_until_200(self):
+        import gate
+        import webview
+
+        self.assertTrue(gate.is_transient_error_page('', status=523, url='https://www.bilinovel.com/search.html'))
+        self.assertTrue(gate.is_transient_error_page('', status=502, url='https://www.bilinovel.com/search.html'))
+        self.assertTrue(gate.is_transient_error_page('', status=200, url='chrome-error://chromewebdata/'))
+        self.assertTrue(gate.is_transient_error_page('', status=None, url='about:blank'))
+        self.assertTrue(gate.is_transient_error_page('<div id="cf-error-details">Origin is unreachable</div>', status=200, url='https://www.bilinovel.com/search.html'))
+        self.assertFalse(gate.is_transient_error_page('<html><body>Normal Search Page</body></html>', status=200, url='https://www.bilinovel.com/search.html'))
+
+        events = []
+        state = {'url': 'https://www.bilinovel.com/search.html', 'title': 'www.bilinovel.com', 'html': '<div id="cf-error-details">Error 523</div>'}
+        class DummyCdp:
+            target_id = 'main-t'
+            session = 'main-s'
+            def is_alive(self):
+                return True
+            def call(self, method, **params):
+                if method == 'Target.getTargetInfo':
+                    return {'targetInfo': {'url': state['url'], 'title': state['title']}}
+                if method == 'Network.getAllCookies':
+                    return {'cookies': [{'name': 'cf_clearance', 'value': 'tok'}]}
+                if method == 'DOM.getDocument':
+                    return {'root': {'nodeId': 1}}
+                if method == 'DOM.getOuterHTML':
+                    return {'outerHTML': state['html']}
+                return {}
+        req = {'url': 'https://www.bilinovel.com/search.html', 'mode': 'live', 'interactive': True, 'delayTimeMs': 350, 'budget': {'admissionUrl': 'http://127.0.0.1:1/admit', 'admissionToken': 'tok'}}
+        resp = {'httpStatus': 523, 'finalUrl': 'https://www.bilinovel.com/search.html', 'diagnostics': {'navigations': 0}}
+        wv = webview.WebView(DummyCdp(), req, resp, {}, emit=lambda ev, **kw: events.append((ev, kw)))
+        wv.frame = 'f1'
+        wv.navigation = 1
+        # Repeated evaluate() on 523 with cf_clearance must never return True or set clear_since.
+        self.assertFalse(wv.evaluate())
+        self.assertIsNone(wv.clear_since)
+        self.assertFalse(wv.evaluate())
+        self.assertIsNone(wv.clear_since)
+        # 429 inside interactive mode must not raise RESTRICTED_RESPONSE.
+        self.assertFalse(wv.handle({'method': 'Network.responseReceived', 'params': {'type': 'Document', 'frameId': 'f1', 'response': {'status': 429, 'url': state['url']}}}))
+        self.assertEqual(resp['httpStatus'], 429)
+        # Once origin recovers to 200 normal page, clear_since starts and then passes after stability window.
+        resp['httpStatus'] = 200
+        state['title'] = 'Search'
+        state['html'] = '<html><body><div class="book">OK</div></body></html>'
+        self.assertFalse(wv.evaluate())
+        self.assertIsNotNone(wv.clear_since)
+        wv.clear_since -= 2.0
+        self.assertTrue(wv.evaluate())
+        nav_523 = [kw for ev, kw in events if ev == 'nav_state' and kw.get('httpStatus') == 523]
+        self.assertEqual(len(nav_523), 1)
+        self.assertTrue(nav_523[0].get('transientError'))
 
 
 class CrossPlatformCompat(unittest.TestCase):

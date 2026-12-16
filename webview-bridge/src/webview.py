@@ -6,7 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, is_challenged, origin)
+from gate import (Gate, HOP_HEADERS, INTERACTIVE_CHALLENGE_SIGNALS, Stop, detect, detect_passive, is_challenged, is_transient_error_page, origin)
 
 
 OUTER_HTML = 'document.documentElement ? document.documentElement.outerHTML : ""'
@@ -370,15 +370,16 @@ class WebView:
         except RuntimeError:
             return False
 
-    def _emit_nav_state(self, status, url, title, has_cf=None):
+    def _emit_nav_state(self, status, url, title, has_cf=None, transient_error=False):
         if not self.interactive:
             return
         if has_cf is None:
             has_cf = self._has_cf_clearance()
-        key = (status, url, title, bool(has_cf))
+        key = (status, url, title, bool(has_cf), bool(transient_error))
         if key != self._last_nav_state:
             self._last_nav_state = key
-            self.emit('nav_state', httpStatus=status, url=url, title=title, hasCfClearance=bool(has_cf))
+            extra = {'transientError': True} if transient_error else {}
+            self.emit('nav_state', httpStatus=status, url=url, title=title, hasCfClearance=bool(has_cf), **extra)
 
     def document(self, allow_passive=False):
         if not self.use_fetch:
@@ -398,6 +399,8 @@ class WebView:
     def evaluate(self):
         self.due = None
         if self.interactive:
+            if hasattr(self.cdp, 'is_alive') and not self.cdp.is_alive():
+                raise Stop('CHALLENGE_REQUIRED', 'window_closed')
             url = self.result.get('finalUrl') or self.url
             status = self.result.get('httpStatus')
             title = self._last_title
@@ -411,10 +414,11 @@ class WebView:
                     self._last_title = title
                 except RuntimeError:
                     pass
-                self._emit_nav_state(status, url, title)
-                if status in (401, 403, 407, 429):
+                transient = is_transient_error_page(f'<title>{title}</title>' if title else '', status, url)
+                self._emit_nav_state(status, url, title, transient_error=transient)
+                if status in (401, 403, 407, 429) or transient:
                     self.clear_since = None
-                    self.due = time.monotonic() + 0.35
+                    self.due = time.monotonic() + (0.5 if transient else 0.35)
                     return False
                 if title and (re.search(r'(?i)just a moment|请稍候|請稍候|attention required|checking your browser', title)
                               or is_challenged(f'<title>{title}</title>', status, url)):
@@ -422,11 +426,19 @@ class WebView:
                     self.due = time.monotonic() + 0.35
                     return False
             else:
-                self._emit_nav_state(status, url, title)
+                transient = is_transient_error_page('', status, url)
+                self._emit_nav_state(status, url, title, transient_error=transient)
+                if transient:
+                    self.clear_since = None
+                    self.due = time.monotonic() + 0.5
+                    return False
             body = self.document(allow_passive=True)
-            if not body.strip() or is_challenged(body, status, url):
+            body_transient = is_transient_error_page(body, status, url)
+            if body_transient and not transient:
+                self._emit_nav_state(status, url, title, transient_error=True)
+            if not body.strip() or is_challenged(body, status, url) or body_transient:
                 self.clear_since = None
-                self.due = time.monotonic() + (0.35 if not self.use_fetch else 0.25)
+                self.due = time.monotonic() + (0.5 if body_transient else (0.35 if not self.use_fetch else 0.25))
                 return False
             now = time.monotonic()
             stable = max(0.35, min(self.delay, 1.5))
@@ -531,7 +543,7 @@ class WebView:
                     self.result['httpStatus'] = status
                     if resp.get('url'):
                         self.result['finalUrl'] = resp['url']
-                    if status == 429:
+                    if status == 429 and not self.interactive:
                         raise Stop('RESTRICTED_RESPONSE', 'HTTP_429', http_status=429)
             return False
         if method in ('Network.requestWillBeSent', 'Fetch.requestPaused'):

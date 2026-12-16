@@ -38,6 +38,12 @@ LOGIN_WALL = re.compile(
     r'<title[^>]*>\s*(?:(?:用户|用戶|会员|會員)?(?:登录|登入|登錄)|sign in|log[ -]?in)|'
     r"""<input\b[^>]{0,512}\btype\s*=\s*["']?password\b|"""
     r'(?:请|請|必须|必須|需要|需)(?:先)?(?:登录|登入|登錄)|login required|(?:log in|sign in) to (?:continue|read|view)', re.I)
+TRANSIENT_ERROR_PAGE = re.compile(
+    r'cf-error-details|cf-error-code|id=["\']cf-wrapper["\']|'
+    r'origin is unreachable|web server is down|a timeout occurred|bad gateway|'
+    r'\berror\s+52[0-6]\b|\b50[234]\s+(?:bad gateway|service (?:temporarily )?unavailable|gateway time-?out)\b',
+    re.I,
+)
 RESTRICTED = {'CHALLENGE_REQUIRED', 'RESTRICTED_RESPONSE'}
 DENIALS = RESTRICTED | {'OFFLINE_BLOCKED', 'BUDGET_EXCEEDED', 'TIMEOUT', 'ERROR', 'NO_DESKTOP_DISPLAY', 'BROWSER_SANDBOX_REQUIRED'}
 MAX_BYTES = 16 * 1024 * 1024
@@ -59,6 +65,16 @@ def is_challenged(text, status=None, url=''):
     if url and LOGIN_LOCATION.search(url):
         return True
     if detect_interactive(text) or detect_passive(text) or LOGIN_WALL.search(text):
+        return True
+    return False
+
+
+def is_transient_error_page(text, status=None, url=''):
+    if status is not None and status >= 500:
+        return True
+    if url and str(url).lower().startswith(('chrome-error://', 'chrome://', 'edge://', 'about:blank')):
+        return True
+    if text and TRANSIENT_ERROR_PAGE.search(text):
         return True
     return False
 
