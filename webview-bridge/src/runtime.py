@@ -484,10 +484,13 @@ class Browser:
         active_port = Path(self.profile_dir) / 'DevToolsActivePort'
         limit = self.deadline if self.deadline is not None else (time.monotonic() + 15.0)
         while time.monotonic() < limit:
-            if active_port.is_file():
-                lines = [ln.strip() for ln in active_port.read_text(errors='replace').splitlines() if ln.strip()]
-                if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith('/'):
-                    return int(lines[0]), lines[1]
+            try:
+                if active_port.is_file():
+                    lines = [ln.strip() for ln in active_port.read_text(errors='replace').splitlines() if ln.strip()]
+                    if len(lines) >= 2 and lines[0].isdigit() and lines[1].startswith('/'):
+                        return int(lines[0]), lines[1]
+            except OSError:
+                pass
             try:
                 text = Path(self.stderr_path).read_text(errors='replace')
                 m = re.search(r'DevTools listening on ws://127\.0\.0\.1:(\d+)(/devtools/\S+)', text)
