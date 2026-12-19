@@ -72,10 +72,12 @@ object Transport {
                     }
                 })
             }
-            .callTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(liveCallTimeoutMs(budget.args.interactiveBrowser, budget.timeout), TimeUnit.MILLISECONDS)
             .connectTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
-            .readTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).build()
+            .readTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).build()
     }
+    internal fun liveCallTimeoutMs(interactive: Boolean, timeoutMs: Int): Long = if (interactive) 0L else timeoutMs.toLong()
     private val normal by lazy { build(false) }
     private val script by lazy { build(true) }
     fun client() = if (rhinoContextOrNull == null) normal else script
@@ -126,7 +128,7 @@ object Transport {
             val url = request.url
             val useCookies = !anonymous && (request.header(CookieManager.cookieJarHeader) == "1" || (url.origin() == origin && Session.hasCookies()))
             val builder = request.newBuilder().removeHeader(CookieManager.cookieJarHeader)
-            if (budget.args.live) builder.header("Connection", "close")
+            // Keep live connections pooled (Keep-Alive / HTTP/2) so multi-stage requests share the verified exit IP.
             if (anonymous || url.origin() != origin) {
                 for (name in request.headers.names().filter(Secrets::sensitive)) {
                     Secrets.header(name, request.header(name).orEmpty())

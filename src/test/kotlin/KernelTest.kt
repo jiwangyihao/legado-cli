@@ -69,6 +69,48 @@ class KernelTest {
             io.legado.app.help.http.CookieStore.getCookie("https://www.bilinovel.com/search.html"))
         assertEquals("FRESH_CF", jarMap["cf_clearance"])
     }
+    @Test fun interactiveCallTimeoutAndLiveKeepAlive() {
+        assertEquals(0L, Transport.liveCallTimeoutMs(interactive = true, timeoutMs = 20000))
+        assertEquals(20000L, Transport.liveCallTimeoutMs(interactive = false, timeoutMs = 20000))
+        // Verify OkHttp RealCall timeout can be cleared mid-interceptor without aborting long interactive waits.
+        val srv = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        var sawConnectionClose = false
+        srv.createContext("/ok") { ex ->
+            sawConnectionClose = ex.requestHeaders.getFirst("Connection")?.equals("close", ignoreCase = true) == true
+            val body = "ok".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        srv.start()
+        try {
+            val interactiveClient = okhttp3.OkHttpClient.Builder()
+                .callTimeout(Transport.liveCallTimeoutMs(interactive = true, timeoutMs = 150), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                .addInterceptor { chain ->
+                    Thread.sleep(250)
+                    chain.proceed(chain.request())
+                }
+                .build()
+            val req = okhttp3.Request.Builder().url("http://127.0.0.1:${srv.address.port}/ok").build()
+            interactiveClient.newCall(req).execute().use { res ->
+                assertEquals(200, res.code)
+                assertEquals("ok", res.body.string())
+            }
+            assertFalse(sawConnectionClose)
+            val boundedClient = okhttp3.OkHttpClient.Builder()
+                .callTimeout(Transport.liveCallTimeoutMs(interactive = false, timeoutMs = 150), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .addInterceptor { chain ->
+                    Thread.sleep(250)
+                    chain.proceed(chain.request())
+                }
+                .build()
+            assertThrows(java.io.InterruptedIOException::class.java) {
+                boundedClient.newCall(req).execute().close()
+            }
+        } finally {
+            srv.stop(0)
+        }
+    }
     @Test fun syntheticFont() {
         val bytes = triangleFont()
         val independent = Font.createFont(Font.TRUETYPE_FONT, bytes.inputStream())
