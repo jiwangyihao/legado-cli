@@ -91,8 +91,6 @@ State is ephemeral by default. Explicit session files are private plaintext, sco
 | `python3 -B -m unittest -v tests.test_webview` | 真浏览器联调、预算、受限响应 / Browser integration, admission and restrictions |
 | `python3 -B webview-bridge/tests/offline.py` | 设备特征、请求顺序、资源清理 / Device profile, request ordering and cleanup |
 
-测试只用合成输入和回环 HTTP。可选差分命令 `python3 -B tests/diff.py "$SOURCES" "$TS_CLI" "$PR_SNAPSHOTS" "$OUT"` 需要独立准备的 12 源输入、已安装依赖的 Bun 基线、含 `base/`、`head/`、`fx/` 的快照及私有输出目录，不是安装步骤。
-
-Tests use synthetic data and loopback HTTP. The optional differential harness needs the separate 12-source set, an installed Bun baseline, snapshots under `base/`, `head/`, `fx/`, and a private output directory. It is not required for installation.
+测试只用合成输入和回环连接，不能证明真实书源可用。 / Synthetic inputs and loopback tests do not establish live source availability.
 
 [GPL-3.0](../LICENSE) · [Luoyacheng/legado](https://github.com/Luoyacheng/legado). 保留上游文件级许可，包括部分 Rhino 适配文件的 GPL-2.0-only 加 Classpath 例外。Upstream file-specific notices remain in force, including GPL-2.0-only with the Classpath exception on some Rhino adapter files.

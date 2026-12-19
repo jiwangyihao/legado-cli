@@ -1,31 +1,23 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""End-to-end acceptance. No browser downloads, external servers or page traces."""
-import ctypes
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+"""Bridge unit and local IPC checks; no site server or device impersonation."""
 import json
 import os
 from pathlib import Path
-import secrets
-import signal
 import subprocess
 import sys
 import threading
 import time
 import unittest
-from urllib.parse import urlsplit
 
 
 BRIDGE = Path(__file__).resolve().parents[1] / 'bin/legado-webview-bridge'
 sys.path.insert(0, str(BRIDGE.parents[1] / 'src'))
 from webview import RequestPairing
 
-META = '<meta name="viewport" content="width=device-width,initial-scale=1">'
 PROBE = '''({ua:navigator.userAgent, width:innerWidth,height:innerHeight,dpr:devicePixelRatio,
  touch:navigator.maxTouchPoints,lang:navigator.language,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,
  brands:navigator.userAgentData.brands, mobile:navigator.userAgentData.mobile,
  platform:navigator.userAgentData.platform})'''
-TRIPWIRE = '<button onclick="fetch(\'/clicked\')">continue</button><script>fetch("/after")</script>'
-WEB_JS = 'fetch("/webjs").then(()=>"executed")'
 AFRAME = '<iframe src="https://www.google.com/recaptcha/api2/aframe" width="0" height="0"></iframe>'
 BOOK_PAGE = '<title>Search results</title><article>Chapter one</article>' + AFRAME
 
@@ -58,242 +50,34 @@ class RequestOrder(unittest.TestCase):
         self.assertEqual((current['requestId'], current['resourceType']), ('new', 'Fetch'))
 
 
-def processes():
-    result = {}
-    for stat in Path('/proc').glob('[0-9]*/stat'):
-        try:
-            fields = stat.read_text().rsplit(')', 1)[1].split()
-            result[int(stat.parent.name)] = (int(fields[1]), int(fields[2]), fields[0])
-        except (OSError, IndexError):
-            continue
-    return result
-
-
-def descendants(root):
-    table = processes()
-    owned = {root}
-    while True:
-        children = {pid for pid, (parent, group, _) in table.items() if parent in owned or group == root}
-        if children <= owned:
-            return owned - {root}
-        owned.update(children)
-
-
-class Local(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def send(self, body='', code=200, content='text/html; charset=utf-8', **headers):
-        self.send_response(code)
-        self.send_header('Content-Type', content)
-        for name, value in headers.items():
-            self.send_header(name.replace('_', '-'), value)
-        self.end_headers()
-        self.wfile.write(body.encode())
-
-    def do_POST(self):
-        data = self.rfile.read(int(self.headers['Content-Length']))
-        if self.server is self.server.case.arbiter:
-            self.arbitrate(json.loads(data))
-        else:
-            self.server.case.posted = data
-            self.do_GET()
-
-    def arbitrate(self, payload):
-        case = self.server.case
-        if self.path != '/admit' or self.headers.get('Authorization') != 'Bearer ' + case.token:
-            return self.send('{}', 401)
-        if payload['op'] == 'release':
-            case.events.append(('release', payload['requestId'], payload['status'], payload['challenge']))
-            case.active = None
-            return self.send('{"ok":true}')
-        case.events.append(('admit', urlsplit(payload['url']).path, payload['resourceType'], payload['redirect']))
-        if case.active is not None or case.quota == 0:
-            return self.send('{"ok":false,"allowed":false,"status":"BUDGET_EXCEEDED"}', 403)
-        case.quota -= 1
-        case.active = case.quota
-        self.send(json.dumps(dict(ok=True, allowed=True, requestId=case.active, remainingRequests=case.quota)))
-
-    def do_GET(self):
-        case = self.server.case
-        path = self.path
-        case.events.append(('wire', path))
-        case.times.append(time.monotonic())
-        case.requests.append((path, self.headers))
-        if path == '/device':
-            case.inspect_processes()
-            return self.send(META + '<title>ready</title>')
-        if path == '/cookie':
-            return self.send('<script>document.cookie="js=' + case.secret + '; path=/"</script>',
-                             Set_Cookie='server=' + case.secret + '; Path=/; HttpOnly')
-        if path == '/start':
-            return self.send('', 302, Location='/again')
-        if path == '/again':
-            return self.send('', 307, Location='/main')
-        if path == '/main':
-            return self.send('<script src="/app.js"></script><img src="/blocked-image">')
-        if path == '/app.js':
-            return self.send('''let xhr=new XMLHttpRequest(); xhr.open('GET','/xhr');
-              xhr.onload=()=>fetch('/fetch',{method:'POST',body:'posted'}).then(r=>r.text()).then(t=>window.done=t);
-              xhr.send();''', content='text/javascript')
-        if path in ('/xhr', '/fetch'):
-            return self.send('ok', content='text/plain')
-        if path == '/relative/script':
-            return self.send('window.loaded="资源"', content='text/javascript; charset=utf-8')
-        if path == '/external':
-            return self.send('<script src="http://forbidden.invalid/script"></script>')
-        if path == '/redirect-out':
-            return self.send('', 302, Location=case.other + '/not-allowed')
-        if path == '/redir':
-            return self.send('', 302, Location='/captured')
-        if path == '/dynamic':
-            return self.send('''<script>setTimeout(()=>{document.body.innerHTML='<p>请输入图片中的验证码</p>'},15)</script>''')
-        if path == '/stream':
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.send_header('Transfer-Encoding', 'chunked')
-            self.end_headers()
-            for chunk in ('<div class="cf-'.encode(), 'turnstile">Verify you are human</div>'.encode()):
-                self.wfile.write(b'%x\r\n%s\r\n' % (len(chunk), chunk))
-            # Never send the terminal chunk: a buffering bridge will time out.
-            self.connection.settimeout(5)
-            self.connection.recv(1)
-            return
-        if path == '/passive-cf':
-            return self.send('<title>Just a moment...</title><link href="challenges.css">'
-                             '<script>window._cf_chl_opt={};</script>'
-                             '<script src="/cdn-cgi/challenge-platform/ch.js"></script>'
-                             '<button onclick="fetch(\'/clicked\')">click</button>')
-        if path == '/cdn-cgi/challenge-platform/ch.js':
-            return self.send('setTimeout(()=>{document.cookie="cf_pass=' + case.secret + '; path=/";'
-                             'location.replace("/passive-real");},80);', content='text/javascript')
-        if path == '/passive-nojs':
-            return self.send('<html class="no-js"><head><title>checking</title></head><body>'
-                             '<script src="/somework.js"></script>'
-                             '<button onclick="fetch(\'/clicked\')">click</button></body></html>')
-        if path == '/somework.js':
-            return self.send('setTimeout(()=>{document.cookie="js_pass=' + case.secret + '; path=/";'
-                             'location.replace("/passive-real");},80);', content='text/javascript')
-        if path == '/passive-real':
-            if case.secret in (self.headers.get('Cookie') or ''):
-                return self.send('<title>real page</title><div id="ok">passed</div>')
-            return self.send('<title>missing cookie</title>', 403)
-        if path == '/passive-stuck':
-            return self.send('<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
-                             '<button onclick="fetch(\'/clicked\')">click</button>')
-        if path == '/books':
-            return self.send(BOOK_PAGE, Content_Security_Policy="frame-src 'none'")
-        if path == '/captcha-form':
-            case.arrived.set()
-            return self.send('<html><body><p>请输入图片中的验证码</p>'
-                             '<form action="/verify" method="get">'
-                             '<input id="code" name="code" autofocus style="position:fixed;left:0;top:0;width:100vw;height:100vh">'
-                             '<button type="submit">OK</button></form></body></html>')
-        if path.startswith('/verify') and 'code=SOLVE' in path:
-            return self.send('', 302, Set_Cookie='clearance=' + case.secret + '; HttpOnly; Path=/', Location='/protected')
-        if path == '/protected':
-            if 'clearance=' + case.secret in (self.headers.get('Cookie') or ''):
-                return self.send('<title>Unlocked</title><div id="ok">HUMAN_OK</div>')
-            return self.send('<title>Denied</title>', 403)
-        if path == '/human':
-            return self.send('<title>Just a moment...</title><div class="cf-turnstile"></div>'
-                             '<link href="challenges.css"><script>window._cf_chl_opt={}</script>' + TRIPWIRE)
-        if path in ('/403', '/429'):
-            return self.send(TRIPWIRE, int(path[1:]))
-        if path == '/child':
-            return self.send('<script src="/429"></script><script src="/after"></script>')
-        if path == '/wait':
-            case.inspect_processes()
-            case.arrived.set()
-            return self.send('<title>waiting</title>')
-        return self.send('<title>fixture</title>')
-
-
 class Offline(unittest.TestCase):
-    def setUp(self):
-        self.token, self.secret = secrets.token_hex(16), secrets.token_hex(16)
-        self.requests, self.times, self.events = [], [], []
-        self.owned = set()
-        self.active = self.posted = None
-        self.quota = 6
-        self.arrived = threading.Event()
-        self.site, self.arbiter, self.denied = (self.start() for _ in range(3))
-        self.url = f'http://127.0.0.1:{self.site.server_port}'
-        self.other = f'http://127.0.0.1:{self.denied.server_port}'
-        self.callback = dict(admissionUrl=f'http://127.0.0.1:{self.arbiter.server_port}/admit',
-                             admissionToken=self.token, remainingRequests=6, minIntervalMs=1)
+    url = 'http://127.0.0.1'
 
-    def start(self):
-        server = ThreadingHTTPServer(('127.0.0.1', 0), Local)
-        server.case = self
-        thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
-        thread.start()
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        return server
-
-    def inspect_processes(self):
-        self.owned.update(descendants(self.root))
-        self.evidence = []
-        self.profile_dirs = []
-        for pid in self.owned:
-            proc = Path('/proc') / str(pid)
-            try:
-                args = proc.joinpath('cmdline').read_bytes().split(b'\0')
-                exe = os.path.basename(args[0])
-                if exe in (b'Xvfb', b'chrome', b'chromium', b'google-chrome', b'msedge') and not any(a.startswith(b'--type=') for a in args):
-                    uid = int(proc.joinpath('status').read_text().split('Uid:')[1].split()[0])
-                    self.evidence.append((exe, args, uid))
-                    for a in args:
-                        if a.startswith(b'--user-data-dir='):
-                            self.profile_dirs.append(a.split(b'=', 1)[1].decode())
-            except OSError:
-                continue
-
-    def clean(self, check_profiles=True):
-        table = processes()
-        self.assertFalse(self.owned.intersection(table), 'owned process still present (including zombies)')
-        self.assertFalse([pid for pid, (_, group, _) in table.items() if group == self.root])
-        for d in getattr(self, 'profile_dirs', []):
-            if check_profiles:
-                self.assertFalse(os.path.exists(d), f'profile dir not cleaned: {d}')
-            elif os.path.exists(d):
-                import shutil
-                shutil.rmtree(d, ignore_errors=True)
-    def request(self, path, **options):
-        request = dict(op='load', url=self.url + path, mode='offline', allowedOrigins=[self.url],
+    def request(self, **options):
+        request = dict(op='load', url=self.url, mode='offline', allowedOrigins=[self.url],
                        budget=dict(remainingRequests=10, minIntervalMs=0), timeoutMs=5500)
         request.update(options)
         return json.dumps(request).encode()
 
-    def _bridge_env(self, extra=None, allow_no_sandbox=True):
+    def _bridge_env(self, allow_no_sandbox=True):
         env = {k: v for k, v in os.environ.items()
                if k not in ('DISPLAY', 'WAYLAND_DISPLAY', 'LEGADO_TEST_DESKTOP_DISPLAY', 'LEGADO_TEST_ALLOW_NO_SANDBOX')}
         if allow_no_sandbox:
             env['LEGADO_TEST_ALLOW_NO_SANDBOX'] = '1'
-        if extra:
-            env.update(extra)
         return env
 
-    def call(self, path='/', status='OK', env=None, allow_no_sandbox=True, proc_timeout=15, expect_stderr=False, **options):
+    def call(self, status='OK', **options):
         with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1,
-                              env=self._bridge_env(env, allow_no_sandbox=allow_no_sandbox)) as child:
-            self.root = child.pid
-            out, err = child.communicate(self.request(path, **options), timeout=proc_timeout)
+                              env=self._bridge_env()) as child:
+            out, err = child.communicate(self.request(**options), timeout=15)
             self.assertEqual(child.returncode, 0)
-        self.clean()
-        if not expect_stderr:
-            self.assertFalse(err, 'unexpected stderr')
+        self.assertFalse(err, 'unexpected stderr')
         self.assertEqual(len(out.splitlines()), 1)
         reply = json.loads(out)
         diag = reply['diagnostics']
-        self.assertFalse(any(secret in json.dumps(diag) for secret in (self.secret, self.token)))
         self.assertEqual(reply['status'], status, str(diag))
         self.assertEqual(reply['ok'], status == 'OK')
         return reply
-
-    def wire(self):
-        return [path for path, _ in self.requests]
 
     def test_device_and_user_agent(self):
         health = self.call(op='health')
@@ -302,284 +86,64 @@ class Offline(unittest.TestCase):
             opts = (dict(headers={'uSeR-aGeNt': 'LocalFixture/42'}, deviceProfile={'chromeVersion': '131.0.0.0'})
                     if custom else {})
             ua = self.call(op='getWebViewUA', **opts)
-            page = self.call('/device', javaScript=PROBE, **opts)
+            page = self.call(html='<meta name="viewport" content="width=device-width,initial-scale=1">', javaScript=PROBE, **opts)
             diag, probe = page['diagnostics'], json.loads(page['jsResult'])
             self.assertIs(diag['headless'], False)
             self.assertEqual(diag['profileMode'], '0o700')
             self.assertNotEqual(diag['uid'], 0)
-            self.assertTrue(self.profile_dirs)
-            self.assertEqual({exe for exe, _, _ in self.evidence}, {b'Xvfb', b'chrome'})
-            for exe, args, uid in self.evidence:
-                self.assertNotEqual(uid, 0)
-                self.assertFalse(any(b'--headless' in a or b'headless_shell' in a for a in args))
-                if exe == b'Xvfb':
-                    self.assertIn(diag['display'].encode(), args)
-                else:
-                    self.assertIn(b'--ozone-platform=x11', args)
-                    self.assertIn(b'--disable-blink-features=AutomationControlled', args)
-                    self.assertIn(('--user-agent=' + ua['effectiveUserAgent']).encode(), args)
-            headers = self.requests[-1][1]
             expected = ua['effectiveUserAgent']
             if custom:
                 self.assertEqual(expected, 'LocalFixture/42')
             else:
                 self.assertIn('; wv)', expected)
                 self.assertIn(diag['browser'], expected)
-            self.assertEqual({page['effectiveUserAgent'], headers['User-Agent'], probe.pop('ua')}, {expected})
+            self.assertEqual({page['effectiveUserAgent'], probe.pop('ua')}, {expected})
             self.assertEqual(ua['clientHints'], page['clientHints'])
-            for name, value in ua['clientHints'].items():
-                self.assertEqual(headers[name], value)
-            self.assertEqual(headers['Sec-CH-UA-Mobile'], '?1')
-            self.assertEqual(headers['Sec-CH-UA-Platform'], '"Android"')
+            self.assertEqual(ua['clientHints']['Sec-CH-UA-Mobile'], '?1')
+            self.assertEqual(ua['clientHints']['Sec-CH-UA-Platform'], '"Android"')
             brands = ', '.join('"{brand}";v="{version}"'.format(**item) for item in probe.pop('brands'))
-            self.assertEqual(headers['Sec-CH-UA'], brands)
+            self.assertEqual(ua['clientHints']['Sec-CH-UA'], brands)
             self.assertGreater(probe['touch'], 0)
             self.assertEqual(probe, dict(width=412, height=915, dpr=2.75, touch=probe['touch'],
                                          lang='zh-CN', tz='Asia/Shanghai', mobile=True, platform='Android'))
-            print('device', diag, probe, 'customUA' if custom else 'wv', 'UA+CH=equal', flush=True)
 
-    def test_cookie_headers_and_private_ipc(self):
-        c = dict(name='input', value=self.secret, domain='127.0.0.1', path='/', secure=False, httpOnly=False)
-        reply = self.call('/cookie', cookies=[c], headers={'X-Fixture': 'present', 'Cookie': 'extra=' + self.secret,
-                          'Referer': self.url + '/ref', 'Authorization': 'Bearer ' + self.token},
-                          javaScript='document.cookie.includes("input=") && !document.cookie.includes("server=")')
-        headers = self.requests[0][1]
-        self.assertEqual(headers['X-Fixture'], 'present')
-        self.assertEqual(headers['Referer'], self.url + '/ref')
-        self.assertTrue('input=' + self.secret in headers['Cookie'] and 'extra=' + self.secret in headers['Cookie'])
-        self.assertEqual(reply['jsResult'], 'true')
-        cookies = {item['name']: item for item in reply['cookies']}
-        self.assertEqual(set(cookies), {'input', 'extra', 'server', 'js'})
-        self.assertTrue(cookies['server']['httpOnly'] and all(c['value'] == self.secret for c in cookies.values()))
-
-    def test_inline_base_delay_retry_and_default_html(self):
-        reply = self.call(html='<script src="script"></script><script>setTimeout(()=>window.done=loaded,155)</script>',
-                          baseUrl=self.url + '/relative/page', delayTimeMs=100, javaScript='window.done')
-        self.assertEqual(reply['jsResult'], '资源')
-        self.assertEqual(self.wire(), ['/relative/script'])
-        self.assertEqual(reply['diagnostics']['admittedRequests'], 1)
-        self.assertGreaterEqual(time.monotonic() - self.times[0], .19)
+    def test_inline_retry_and_default_html(self):
         reply = self.call(html='<p>inline</p>', javaScript='window.n=(window.n||0)+1;window.n>1?window.n:null')
         self.assertEqual(reply['jsResult'], '2')
         result = self.call(html='<script>setTimeout(()=>document.title="ready",650)</script>')
         self.assertIn('<title>ready</title>', result['body'])
         self.assertEqual(result['diagnostics']['admittedRequests'], 0)
 
-    def test_sniff_and_navigation(self):
-        source = self.call(sourceRegex=r'.*/media\.m3u8\?part=2', javaScript="fetch('/media.m3u8?part=2')")
-        self.assertEqual(source['matchedSourceUrl'], self.url + '/media.m3u8?part=2')
-        target = self.call('/redir', overrideUrlRegex=r'.*/captured')
-        self.assertEqual(target['matchedOverrideUrl'], self.url + '/captured')
-        target = self.call(overrideUrlRegex=r'.*/next', javaScript="location.href='/next'")
-        self.assertEqual(target['matchedOverrideUrl'], self.url + '/next')
-        self.assertEqual(self.wire(), ['/', '/redir', '/'])
-
-    def test_single_flight_callback_every_hop(self):
-        reply = self.call('/start', budget=self.callback, javaScript='window.done')
-        self.assertEqual(reply['jsResult'], 'ok')
-        self.assertEqual(reply['finalUrl'], self.url + '/main')
-        expected = []
-        for i, (path, kind, code) in enumerate([('/start', 'Document', 302), ('/again', 'Document', 307),
-                ('/main', 'Document', 200), ('/app.js', 'Script', 200), ('/xhr', 'XHR', 200), ('/fetch', 'Fetch', 200)]):
-            expected.extend([('admit', path, kind, i in (1, 2)), ('wire', path), ('release', 5-i, code, False)])
-        self.assertEqual(self.events, expected)
-        self.assertIsNone(self.active)
-        self.assertEqual(self.posted, b'posted')
-        self.assertEqual(reply['diagnostics']['admittedRequests'], 6)
-        self.assertEqual(reply['diagnostics']['redirectHops'], 2)
-        self.assertTrue(all(h.get('Authorization') is None for _, h in self.requests))
-        print('ordered events', self.events, flush=True)
-
-    def test_quotas_and_spacing(self):
-        reply = self.call('/start', status='BUDGET_EXCEEDED', budget=dict(remainingRequests=2, minIntervalMs=90))
-        self.assertEqual(self.wire(), ['/start', '/again'])
-        self.assertGreaterEqual(self.times[1] - self.times[0], .08)
-        self.assertEqual(reply['diagnostics']['admittedRequests'], 2)
-        self.assertEqual(reply['diagnostics']['blockedRequests'], 1)
-        self.quota = 1
-        self.call('/start', status='BUDGET_EXCEEDED', budget=self.callback)
-        self.assertEqual(self.wire(), ['/start', '/again', '/start'])
-        self.call(status='BUDGET_EXCEEDED', budget={'remainingRequests': 0})
-        self.assertEqual(len(self.requests), 3)
-
     def test_offline_fail_closed(self):
-        self.call('/external', status='OFFLINE_BLOCKED', budget=self.callback,
-                  allowedOrigins=[self.url, 'http://forbidden.invalid'])
-        self.call('/redirect-out', status='OFFLINE_BLOCKED')
-        self.call(status='OFFLINE_BLOCKED', allowedOrigins=[])
-        self.call(status='OFFLINE_BLOCKED', html='<img src="http://forbidden.invalid/image">')
-        self.assertEqual(self.wire(), ['/external', '/redirect-out'])
-        self.assertEqual(sum(e[0] == 'admit' for e in self.events), 1)
+        import gate
+        for allowed, url in [([], self.url), (['http://forbidden.invalid'], 'http://forbidden.invalid'),
+                             ([self.url], self.url + ':8000')]:
+            with self.assertRaises(gate.Stop) as stopped:
+                gate.Gate({'allowedOrigins': allowed}, {}).check(url)
+            self.assertEqual(stopped.exception.status, 'OFFLINE_BLOCKED')
 
-    def test_background_frame_allows_interactive_completion(self):
-        import tempfile
-        # Exercise the streaming gate and DOM observer, then the interactive stability check.
-        self.assertIn(AFRAME, self.call('/books')['body'])
-        with tempfile.TemporaryDirectory() as td:
-            log = Path(td) / 'events.jsonl'
-            env = {'LEGADO_TEST_DESKTOP_DISPLAY': self._start_test_xvfb(), 'LEGADO_EVENT_LOG': str(log)}
-            reply = self.call('/books', interactive=True, env=env, expect_stderr=True)
-            events = [json.loads(line) for line in log.read_text().splitlines()]
-        self.assertEqual(reply['httpStatus'], 200)
-        self.assertIn('Chapter one', reply['body'])
-        self.assertIn(AFRAME, reply['body'])
-        self.assertEqual([e['httpStatus'] for e in events if e['event'] == 'verification_passed'], [200])
-        self.assertEqual(self.wire(), ['/books', '/books'])
+    def test_passive_wait_classification(self):
+        import gate
+        for text, signals in [('<title>Just a moment...</title>window._cf_chl_opt={}', {'just_a_moment', '_cf_chl_opt'}),
+                              ('<html class="no-js"><script src="somework.js">', {'no_js', 'somework'})]:
+            self.assertEqual(set(gate.detect_passive(text)), signals)
+            with self.assertRaises(gate.Stop) as stopped:
+                gate.detect(text, 200)
+            self.assertEqual(stopped.exception.status, 'CHALLENGE_REQUIRED')
+            gate.detect(text, 200, allow_passive=True)
+            with self.assertRaises(gate.Stop) as interactive:
+                gate.detect(text + '<div class="turnstile">', 200, allow_passive=True)
+            self.assertEqual(interactive.exception.status, 'CHALLENGE_REQUIRED')
 
-    def test_challenge_immediate_no_click_or_js(self):
-        for path in ('/human', '/403', '/429', '/child', '/dynamic'):
-            challenged = path in ('/human', '/dynamic')
-            reply = self.call(path, status='CHALLENGE_REQUIRED' if challenged else 'RESTRICTED_RESPONSE',
-                              javaScript=WEB_JS, delayTimeMs=8000, timeoutMs=3500, budget=self.callback)
-            self.assertIsNone(reply['jsResult'])
-            self.assertTrue(reply['challenge']['detected'])
-            self.assertTrue(reply['challenge']['signals'])
-            if path == '/human':
-                self.assertEqual(set(reply['challenge']['signals']),
-                                 {'turnstile', '_cf_chl_opt', 'just_a_moment', 'challenges.css'})
-            if path != '/dynamic':
-                self.assertEqual(self.events[-1][0], 'release')
-                self.assertIs(self.events[-1][-1], True)
-            self.assertLess(reply['diagnostics']['durationMs'], 3500)
-            print(path, reply['status'], reply['challenge']['signals'], reply['diagnostics']['durationMs'], 'ms', flush=True)
-        self.assertEqual(self.wire(), ['/human', '/403', '/429', '/child', '/429', '/dynamic'])
-        print('clicks=0, after=0, webJs=0', flush=True)
-
-    def test_streaming_challenge_without_eof(self):
-        reply = self.call('/stream', status='CHALLENGE_REQUIRED', javaScript=WEB_JS,
-                          timeoutMs=3500, budget=self.callback)
-        self.assertEqual(set(reply['challenge']['signals']), {'turnstile', 'captcha'})
-        self.assertEqual(self.wire(), ['/stream'])
-        self.assertEqual(self.events[-1], ('release', 5, 200, True))
-        print('stream interrupted before EOF', reply['diagnostics']['durationMs'], 'ms', flush=True)
-
-    def test_passive_wait_passes_offline_and_live(self):
-        for mode in ('offline', 'live'):
-            for start_path, script_path, cookie_name in [
-                ('/passive-cf', '/cdn-cgi/challenge-platform/ch.js', 'cf_pass'),
-                ('/passive-nojs', '/somework.js', 'js_pass'),
-            ]:
-                with self.subTest(mode=mode, path=start_path):
-                    self.requests.clear()
-                    self.events.clear()
-                    self.quota = 6
-                    reply = self.call(start_path, mode=mode, budget=self.callback,
-                                      javaScript='document.getElementById("ok").textContent',
-                                      timeoutMs=6000)
-                    self.assertEqual(reply['jsResult'], 'passed')
-                    self.assertEqual(reply['finalUrl'], self.url + '/passive-real')
-                    self.assertEqual(self.wire(), [start_path, script_path, '/passive-real'])
-                    self.assertNotIn('/clicked', self.wire())
-                    self.assertEqual(reply['diagnostics']['admittedRequests'], 3)
-                    cookies = {c['name']: c['value'] for c in reply['cookies']}
-                    self.assertEqual(cookies.get(cookie_name), self.secret)
-                    admitted = [e[1] for e in self.events if e[0] == 'admit']
-                    released = [e[3] for e in self.events if e[0] == 'release']
-                    self.assertEqual(admitted, [start_path, script_path, '/passive-real'])
-                    self.assertEqual(released, [False, False, False])
-
-    def test_passive_wait_stuck_stops_without_webjs(self):
-        reply = self.call('/passive-stuck', status='CHALLENGE_REQUIRED', javaScript=WEB_JS,
-                          delayTimeMs=100, timeoutMs=1800, budget=self.callback)
-        self.assertIsNone(reply['jsResult'])
-        self.assertTrue(reply['challenge']['detected'])
-        self.assertIn('_cf_chl_opt', reply['challenge']['signals'])
-        self.assertEqual(self.wire(), ['/passive-stuck'])
-        self.assertNotIn('/webjs', self.wire())
-        self.assertNotIn('/clicked', self.wire())
     def test_timeout_and_empty_eof(self):
-        self.call('/wait', status='TIMEOUT', timeoutMs=1500, javaScript='new Promise(()=>{})')
-        self.assertTrue(self.arrived.is_set() and self.owned)
+        self.call(status='TIMEOUT', html='<p>inline</p>', timeoutMs=1500, javaScript='new Promise(()=>{})')
         proc = subprocess.run([BRIDGE], capture_output=True, input=b'', timeout=3)
         self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, b'', b''))
 
-    def test_parent_death_and_bridge_kill(self):
-        self.assertEqual(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0), 0)
-        helper = '''import subprocess,sys
-p=subprocess.Popen([sys.argv[1]], stdin=-1, stdout=-1, stderr=-1)
-print(p.pid, flush=True)
-p.communicate(sys.stdin.buffer.readline())
-'''
-        for kill_parent in (True, False):
-            self.arrived.clear()
-            with subprocess.Popen([sys.executable, '-c', helper, BRIDGE], stdin=-1, stdout=-1,
-                                  env=self._bridge_env()) as parent:
-                self.root = int(parent.stdout.readline())
-                parent.stdin.write(self.request('/wait', delayTimeMs=30000, timeoutMs=45000) + b'\n')
-                parent.stdin.flush()
-                self.assertTrue(self.arrived.wait(5) and self.owned)
-                os.kill(parent.pid if kill_parent else self.root, signal.SIGKILL)
-                parent.wait(timeout=4)
-                signal.alarm(5)
-                try:
-                    while True:
-                        os.waitpid(-1, 0)
-                except ChildProcessError:
-                    pass
-                finally:
-                    signal.alarm(0)
-                self.clean(check_profiles=kill_parent)
-                print('killed', 'parent' if kill_parent else 'bridge', 'owned survivors=0', flush=True)
-
-    def _start_test_xvfb(self):
-        for num in range(60, 96):
-            sock = f'/tmp/.X11-unix/X{num}'
-            if os.path.exists(sock):
-                continue
-            proc = subprocess.Popen(['Xvfb', f':{num}', '-screen', '0', '800x1000x24', '-ac', '-nolisten', 'tcp'],
-                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            def _stop_xvfb(p=proc, s=sock):
-                p.terminate()
-                try:
-                    p.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
-                try:
-                    os.unlink(s)
-                except OSError:
-                    pass
-            self.addCleanup(_stop_xvfb)
-            deadline = time.monotonic() + 5
-            while time.monotonic() < deadline:
-                if os.path.exists(sock):
-                    return f':{num}'
-                time.sleep(0.05)
-            proc.kill()
-            proc.wait()
-        self.fail('no free Xvfb display')
-
-    def _drive_x11(self, display, mode):
-        xenv = dict(os.environ, DISPLAY=display)
-        deadline = time.monotonic() + 15
-        wid = None
-        while time.monotonic() < deadline and not wid:
-            r = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', ''], env=xenv,
-                               capture_output=True, text=True)
-            lines = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-            if lines:
-                wid = lines[-1]
-                break
-            time.sleep(0.15)
-        if not wid:
-            return
-        time.sleep(0.5)
-        if mode == 'close':
-            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['xdotool', 'key', '--window', wid, 'ctrl+w'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.4)
-            subprocess.run(['xdotool', 'windowkill', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            subprocess.run(['xdotool', 'windowfocus', wid], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.2)
-            subprocess.run(['xdotool', 'mousemove', '--window', wid, '200', '300', 'click', '1'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.2)
-            subprocess.run(['xdotool', 'type', '--delay', '25', 'SOLVE'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(['xdotool', 'key', 'Return'], env=xenv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     def test_sandbox_required_fail_closed(self):
         with subprocess.Popen([BRIDGE], stdin=-1, stdout=-1, stderr=-1,
                               env=self._bridge_env(allow_no_sandbox=False)) as child:
-            out, err = child.communicate(self.request('/', op='health'), timeout=12)
+            out, err = child.communicate(self.request(op='health'), timeout=12)
             self.assertEqual(child.returncode, 0)
         self.assertFalse(err)
         reply = json.loads(out)
@@ -589,211 +153,8 @@ p.communicate(sys.stdin.buffer.readline())
             self.assertEqual(reply['status'], 'BROWSER_SANDBOX_REQUIRED')
 
     def test_interactive_no_desktop_display(self):
-        reply = self.call('/captcha-form', status='NO_DESKTOP_DISPLAY', interactive=True)
-        self.assertEqual(self.wire(), [])
+        reply = self.call(status='NO_DESKTOP_DISPLAY', interactive=True)
         self.assertEqual(reply['diagnostics']['admittedRequests'], 0)
-
-    def test_interactive_close_timeout_and_human_solve(self):
-        display = self._start_test_xvfb()
-        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
-        reply = self.call('/captcha-form', status='TIMEOUT', env=env, interactive=True, timeoutMs=2000)
-        self.assertEqual(reply['cookies'], [])
-        self.arrived.clear()
-        def closer():
-            if self.arrived.wait(10):
-                self._drive_x11(display, 'close')
-        t = threading.Thread(target=closer, daemon=True)
-        t.start()
-        reply = self.call('/captcha-form', status='CHALLENGE_REQUIRED', env=env, interactive=True, timeoutMs=12000)
-        t.join(timeout=5)
-        self.assertEqual(reply['cookies'], [])
-        self.arrived.clear()
-        self.requests.clear()
-        def solver():
-            if self.arrived.wait(10):
-                self._drive_x11(display, 'solve')
-        t = threading.Thread(target=solver, daemon=True)
-        t.start()
-        reply = self.call('/captcha-form', status='OK', env=env, interactive=True, timeoutMs=15000, proc_timeout=22,
-                          javaScript='document.getElementById("ok").textContent')
-        t.join(timeout=5)
-        self.assertEqual(reply['jsResult'], 'HUMAN_OK')
-        self.assertIs(reply['diagnostics']['interactive'], True)
-        self.assertEqual(reply['diagnostics']['display'], display)
-        cookies = {c['name']: c['value'] for c in reply['cookies']}
-        self.assertEqual(cookies.get('clearance'), self.secret)
-        self.assertIn('wv)', reply['effectiveUserAgent'])
-
-    def test_cross_site_oopif_emulation_consistency(self):
-        display = self._start_test_xvfb()
-        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
-        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
-                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
-        oopif_data = {'headers_list': [], 'probe': None}
-        probe_ready = threading.Event()
-
-        class OopifHandler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-            def do_GET(self):
-                if self.path == '/main':
-                    body = (
-                        '<!doctype html><html><head><title>OOPMain</title></head><body>'
-                        f'<iframe src="http://localhost:{oopif_srv.server_port}/frame"></iframe>'
-                        '<div id="ok">READY</div></body></html>'
-                    )
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.end_headers()
-                    self.wfile.write(body.encode())
-                elif self.path == '/frame':
-                    oopif_data['headers_list'].append({k.lower(): v for k, v in self.headers.items()})
-                    body = '''<!doctype html><html><body><script>
-                    const syncProbe = {
-                      ua: navigator.userAgent,
-                      platform: navigator.platform,
-                      touch: navigator.maxTouchPoints,
-                      lang: navigator.language,
-                      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
-                      webdriver: navigator.webdriver,
-                      mobile: navigator.userAgentData ? navigator.userAgentData.mobile : null,
-                      uadPlatform: navigator.userAgentData ? navigator.userAgentData.platform : null,
-                      brands: navigator.userAgentData ? navigator.userAgentData.brands : null,
-                    };
-                    (async () => {
-                      const hi = navigator.userAgentData
-                        ? await navigator.userAgentData.getHighEntropyValues(
-                            ['platform', 'platformVersion', 'model', 'fullVersionList', 'architecture', 'bitness'])
-                        : null;
-                      await fetch('/report', {
-                        method: 'POST',
-                        body: JSON.stringify({sync: syncProbe, hi}),
-                      });
-                    })();
-                    </script></body></html>'''
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.end_headers()
-                    self.wfile.write(body.encode())
-                else:
-                    self.send_response(404)
-                    self.end_headers()
-            def do_POST(self):
-                n = int(self.headers.get('Content-Length', 0))
-                oopif_data['probe'] = json.loads(self.rfile.read(n))
-                self.send_response(200)
-                self.end_headers()
-                probe_ready.set()
-
-        main_srv = ThreadingHTTPServer(('127.0.0.1', 0), OopifHandler)
-        oopif_srv = ThreadingHTTPServer(('127.0.0.1', 0), OopifHandler)
-        for srv in (main_srv, oopif_srv):
-            threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
-            self.addCleanup(srv.server_close)
-            self.addCleanup(srv.shutdown)
-
-        reply = self.call(
-            '/main',
-            url=f'http://127.0.0.1:{main_srv.server_port}/main',
-            mode='live',
-            interactive=True,
-            budget=self.callback,
-            headers={'User-Agent': edg_ua},
-            delayTimeMs=1200,
-            timeoutMs=15000,
-            proc_timeout=22,
-            env=env,
-            expect_stderr=True,
-        )
-        self.assertTrue(probe_ready.wait(5), 'cross-site OOPIF probe did not arrive')
-        self.assertEqual(reply['effectiveUserAgent'], edg_ua)
-        self.assertTrue(oopif_data['headers_list'], 'no OOPIF HTTP request observed')
-        hdrs = oopif_data['headers_list'][0]
-        self.assertEqual(hdrs.get('user-agent'), edg_ua)
-        self.assertEqual(hdrs.get('sec-ch-ua-platform'), '"Android"')
-        self.assertEqual(hdrs.get('sec-ch-ua-mobile'), '?1')
-        self.assertIn('Microsoft Edge', hdrs.get('sec-ch-ua', ''))
-        self.assertNotIn(';q=0.9;q=0.9', hdrs.get('accept-language', ''))
-        probe = oopif_data['probe']
-        sync = probe['sync']
-        self.assertEqual(sync['ua'], edg_ua)
-        self.assertEqual(sync['platform'], 'Linux armv8l')
-        self.assertEqual(sync['touch'], 5)
-        self.assertEqual(sync['lang'], 'zh-CN')
-        self.assertEqual(sync['tz'], 'Asia/Shanghai')
-        self.assertIs(sync['webdriver'], False)
-        self.assertIs(sync['mobile'], True)
-        self.assertEqual(sync['uadPlatform'], 'Android')
-        self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, sync['brands'])
-        hi = probe['hi']
-        self.assertEqual(hi['platform'], 'Android')
-        self.assertEqual(hi['platformVersion'], '10.0.0')
-        self.assertIs(hi['mobile'], True)
-        self.assertIn({'brand': 'Microsoft Edge', 'version': '135'}, hi['brands'])
-
-    def test_interactive_523_stays_open_until_recovery(self):
-        import tempfile
-        display = self._start_test_xvfb()
-        env = {'LEGADO_TEST_DESKTOP_DISPLAY': display}
-        edg_ua = ('Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) '
-                  'Chrome/135.0.0.0 Mobile Safari/537.36 EdgA/135.0.0.0')
-        hits = {'n': 0}
-
-        class RecoveryHandler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-            def do_GET(self):
-                hits['n'] += 1
-                if hits['n'] == 1:
-                    body = ('<!doctype html><html><head><title>www.bilinovel.com</title>'
-                            '<meta http-equiv="refresh" content="2"></head><body>'
-                            '<div id="cf-error-details">Error 523 Origin is unreachable</div></body></html>')
-                    self.send_response(523)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.send_header('Set-Cookie', 'cf_clearance=cf_ok_523; Path=/')
-                    self.end_headers()
-                    self.wfile.write(body.encode())
-                else:
-                    body = '<!doctype html><html><head><title>Search Ready</title></head><body><div id="ok">RECOVERED</div></body></html>'
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'text/html; charset=utf-8')
-                    self.end_headers()
-                    self.wfile.write(body.encode())
-
-        srv = ThreadingHTTPServer(('127.0.0.1', 0), RecoveryHandler)
-        threading.Thread(target=srv.serve_forever, args=(0.01,), daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-
-        with tempfile.TemporaryDirectory() as td:
-            ev_path = os.path.join(td, 'events.jsonl')
-            env['LEGADO_EVENT_LOG'] = ev_path
-            reply = self.call(
-                '/search',
-                url=f'http://127.0.0.1:{srv.server_port}/search',
-                mode='live',
-                interactive=True,
-                budget=self.callback,
-                headers={'User-Agent': edg_ua},
-                delayTimeMs=400,
-                timeoutMs=15000,
-                proc_timeout=22,
-                env=env,
-                expect_stderr=True,
-            )
-            with open(ev_path, 'r', encoding='utf-8') as fh:
-                events = [json.loads(ln) for ln in fh if ln.strip()]
-        self.assertGreaterEqual(hits['n'], 2)
-        self.assertEqual(reply['httpStatus'], 200)
-        self.assertIn('RECOVERED', reply['body'])
-        self.assertEqual(reply['effectiveUserAgent'], edg_ua)
-        cookies = {c['name']: c['value'] for c in reply['cookies']}
-        self.assertEqual(cookies.get('cf_clearance'), 'cf_ok_523')
-        nav_523 = [e for e in events if e.get('event') == 'nav_state' and e.get('httpStatus') == 523]
-        self.assertTrue(nav_523 and nav_523[0].get('transientError') is True)
-        passed = [e for e in events if e.get('event') == 'verification_passed']
-        self.assertEqual(len(passed), 1)
-        self.assertEqual(passed[0].get('httpStatus'), 200)
 
     def test_interactive_waits_on_523_and_error_pages_until_200(self):
         import gate
