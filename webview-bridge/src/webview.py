@@ -188,6 +188,41 @@ def _cookie(c):
     return {key: c[key] for key in COOKIE_FIELDS if c.get(key) is not None}
 
 
+def _cookie_rank(c, index, now):
+    value = c.get('value')
+    valid_val = 1 if value else 0
+    exp = c.get('expires')
+    try:
+        exp_num = float(exp) if exp is not None else -1.0
+    except (TypeError, ValueError):
+        exp_num = -1.0
+    not_expired = 0 if (exp_num > 0 and exp_num <= now) else 1
+    exp_score = exp_num if exp_num > 0 else 0.0
+    has_partition = 1 if c.get('partitionKey') else 0
+    return (valid_val, not_expired, exp_score, has_partition, index)
+
+
+def _dedupe_cookies(cookies, now=None):
+    now = time.time() if now is None else now
+    winners = {}
+    order = []
+    for idx, raw in enumerate(cookies or []):
+        name = raw.get('name') or ''
+        if not name:
+            continue
+        domain = (raw.get('domain') or '').lstrip('.').lower()
+        path = raw.get('path') or '/'
+        key = (domain, path, name)
+        rank = _cookie_rank(raw, idx, now)
+        prev = winners.get(key)
+        if prev is None:
+            order.append(key)
+            winners[key] = (rank, raw)
+        elif rank > prev[0]:
+            winners[key] = (rank, raw)
+    return [_cookie(winners[key][1]) for key in order]
+
+
 # Passive DOM observer in an isolated world. No input events, page overrides or
 # access to the admission token. Send only a constant signal name to the host.
 OBSERVER = '''(() => {
@@ -315,7 +350,7 @@ class WebView:
         # Fetch pauses before the network service appends cookies. Use Chromium's
         # path/domain/expiry/HttpOnly filtering, never a raw Cookie header replay.
         if origin(request['url']) == origin(self.result['finalUrl'] or self.url):
-            cookies = self.cdp.call('Network.getCookies', urls=[request['url']])['cookies']
+            cookies = _dedupe_cookies(self.cdp.call('Network.getCookies', urls=[request['url']])['cookies'])
             if cookies:
                 headers['cookie'] = '; '.join(c['name'] + '=' + c['value'] for c in cookies)
         return headers
@@ -367,8 +402,13 @@ class WebView:
 
     def _has_cf_clearance(self):
         try:
+            now = time.time()
             cookies = self.cdp.call('Network.getAllCookies').get('cookies') or []
-            return any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)
+            return any(
+                c.get('name') == 'cf_clearance' and c.get('value')
+                and not (isinstance(c.get('expires'), (int, float)) and 0 < c['expires'] <= now)
+                for c in cookies
+            )
         except RuntimeError:
             return False
 
@@ -667,7 +707,7 @@ class WebView:
                     finished = self.handle(message)
                 if finished:
                     break
-            cookies = [_cookie(c) for c in cdp.call('Network.getAllCookies')['cookies']]
+            cookies = _dedupe_cookies(cdp.call('Network.getAllCookies')['cookies'])
             self.result['cookies'] = cookies
             if self.interactive:
                 has_cf = any(c.get('name') == 'cf_clearance' and c.get('value') for c in cookies)

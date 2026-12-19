@@ -1520,5 +1520,83 @@ class CrossPlatformCompat(unittest.TestCase):
         self.assertIn('Emulation.setUserAgentOverride', mid_methods)
         self.assertIn('Target.setAutoAttach', mid_methods)
         self.assertEqual(mid_methods[-1], 'Runtime.runIfWaitingForDebugger')
+    def test_dedupe_partitioned_and_duplicate_cookies(self):
+        import webview
+        now = 1800000000.0
+        stale = {'name': 'cf_clearance', 'value': 'OLD_CF', 'domain': '.bilinovel.com', 'path': '/',
+                 'expires': now + 86400, 'httpOnly': True, 'secure': True, 'sameSite': 'None'}
+        fresh = {'name': 'cf_clearance', 'value': 'NEW_CF', 'domain': '.bilinovel.com', 'path': '/',
+                 'expires': now + 172800, 'httpOnly': True, 'secure': True, 'sameSite': 'None',
+                 'partitionKey': {'topLevelSite': 'https://bilinovel.com', 'hasCrossSiteAncestor': False}}
+        other = {'name': 'sid', 'value': 'S1', 'domain': 'bilinovel.com', 'path': '/', 'expires': -1}
+
+        # Newer partitioned cookie wins regardless of CDP array order, and partitionKey is stripped.
+        for raw in ([fresh, stale, other], [stale, fresh, other]):
+            deduped = webview._dedupe_cookies(raw, now=now)
+            by_name = [c for c in deduped if c['name'] == 'cf_clearance']
+            self.assertEqual(len(by_name), 1)
+            self.assertEqual(by_name[0]['value'], 'NEW_CF')
+            self.assertNotIn('partitionKey', by_name[0])
+            self.assertEqual(len(deduped), 2)
+
+        # Equal expires prefers partitioned cookie; leading-dot domain variants also dedupe.
+        eq_unpart = dict(stale, domain='bilinovel.com', expires=now + 50000, value='UNPART')
+        eq_part = dict(fresh, domain='.bilinovel.com', expires=now + 50000, value='PART')
+        deduped_eq = webview._dedupe_cookies([eq_part, eq_unpart], now=now)
+        self.assertEqual(len(deduped_eq), 1)
+        self.assertEqual(deduped_eq[0]['value'], 'PART')
+
+        # Expired cookie loses to non-expired cookie.
+        expired = dict(stale, expires=now - 10, value='EXPIRED')
+        session_c = dict(stale, expires=-1, value='LIVE_SESSION')
+        deduped_exp = webview._dedupe_cookies([session_c, expired], now=now)
+        self.assertEqual(len(deduped_exp), 1)
+        self.assertEqual(deduped_exp[0]['value'], 'LIVE_SESSION')
+
+        # WebView.outgoing() and WebView.load() both emit deduplicated cookies.
+        class FakeCdp:
+            session = 's1'
+            def __init__(self):
+                self.events = [
+                    {'method': 'Network.responseReceived', 'sessionId': 's1',
+                     'params': {'type': 'Document', 'frameId': 'f1', 'response': {'status': 200, 'url': 'https://www.bilinovel.com/ok'}}},
+                    {'method': 'Page.frameNavigated', 'sessionId': 's1',
+                     'params': {'frame': {'id': 'f1', 'loaderId': 'L1', 'url': 'https://www.bilinovel.com/ok'}}},
+                    {'method': 'Page.lifecycleEvent', 'sessionId': 's1', 'params': {'name': 'load', 'loaderId': 'L1'}},
+                ]
+            def call(self, method, **params):
+                if method == 'Page.getFrameTree':
+                    return {'frameTree': {'frame': {'id': 'f1'}}}
+                if method == 'Network.getCookies':
+                    return {'cookies': [fresh, stale, other]}
+                if method == 'Network.getAllCookies':
+                    return {'cookies': [fresh, stale, other]}
+                if method == 'DOM.getDocument':
+                    return {'root': {'nodeId': 1}}
+                if method == 'DOM.getOuterHTML':
+                    return {'outerHTML': '<html><title>OK</title><body>hello</body></html>'}
+                if method == 'Runtime.evaluate':
+                    return {'result': {'value': '<html><title>OK</title><body>hello</body></html>'}}
+                return {}
+            def send(self, method, **params):
+                return 1
+            def event(self, timeout=None):
+                return self.events.pop(0) if self.events else None
+            def is_alive(self):
+                return True
+
+        cdp = FakeCdp()
+        req = {'url': 'https://www.bilinovel.com/ok', 'interactive': True, 'offline': False, 'allowHighRisk': True}
+        resp = {'finalUrl': '', 'diagnostics': {'navigations': 0, 'requests': 0, 'blocked': 0, 'redirects': 0},
+                'effectiveUserAgent': 'UA', 'clientHints': {}}
+        wv = webview.WebView(cdp, req, resp, {}, deadline=time.monotonic() + 10)
+        hdrs = wv.outgoing({'url': 'https://www.bilinovel.com/ok', 'headers': {}}, False)
+        self.assertEqual(hdrs['cookie'], 'cf_clearance=NEW_CF; sid=S1')
+        wv.load()
+        cf_out = [c for c in resp['cookies'] if c['name'] == 'cf_clearance']
+        self.assertEqual(len(cf_out), 1)
+        self.assertEqual(cf_out[0]['value'], 'NEW_CF')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

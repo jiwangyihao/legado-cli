@@ -41,6 +41,34 @@ class KernelTest {
             assertEquals("CHALLENGE_REQUIRED", budget.checkRestricted(200, page + marker), marker)
         }
     }
+    @Test fun sessionSyncPrefersFreshCookieOverStaleDuplicate() {
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val fresh = com.google.gson.JsonObject().apply {
+            addProperty("name", "cf_clearance")
+            addProperty("value", "FRESH_CF")
+            addProperty("domain", ".bilinovel.com")
+            addProperty("path", "/")
+            addProperty("expires", nowSec + 172800.0)
+            addProperty("httpOnly", true)
+            addProperty("secure", true)
+        }
+        val stale = com.google.gson.JsonObject().apply {
+            addProperty("name", "cf_clearance")
+            addProperty("value", "STALE_CF")
+            addProperty("domain", "bilinovel.com")
+            addProperty("path", "/")
+            addProperty("expires", nowSec + 86400.0)
+            addProperty("httpOnly", true)
+            addProperty("secure", true)
+        }
+        Session.sync("https://www.bilinovel.com/search.html", listOf(fresh, stale))
+        val out = Session.outgoing("https://www.bilinovel.com/search.html").filter { it.str("name") == "cf_clearance" }
+        assertEquals(1, out.size)
+        assertEquals("FRESH_CF", out[0].str("value"))
+        val jarMap = io.legado.app.help.http.CookieStore.cookieToMap(
+            io.legado.app.help.http.CookieStore.getCookie("https://www.bilinovel.com/search.html"))
+        assertEquals("FRESH_CF", jarMap["cf_clearance"])
+    }
     @Test fun syntheticFont() {
         val bytes = triangleFont()
         val independent = Font.createFont(Font.TRUETYPE_FONT, bytes.inputStream())

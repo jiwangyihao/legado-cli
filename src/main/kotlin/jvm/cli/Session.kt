@@ -113,7 +113,9 @@ object Session {
         }
     }
     private fun remember(c: JsonObject) {
-        val id = listOf("domain","path","name").joinToString("\n") { c.str(it) }
+        val domain = c.str("domain").trimStart('.').lowercase()
+        val path = c.str("path").ifBlank { "/" }
+        val id = listOf(domain, path, c.str("name")).joinToString("\n")
         Secrets.add(c.str("value"))
         val expires = c.get("expires")?.asDouble ?: -1.0
         if (expires >= 0 && expires * 1000 <= System.currentTimeMillis()) cookies.remove(id) else cookies[id] = c
@@ -139,14 +141,28 @@ object Session {
         return result
     }
     fun sync(raw: String, list: List<JsonObject>) {
-        val host = raw.toHttpUrlOrNull()?.host ?: return
+        val host = raw.toHttpUrlOrNull()?.host?.lowercase() ?: return
         val domain = NetworkUtils.getSubDomain(raw)
         domains += domain
-        cookies.entries.removeIf { it.value.str("domain").trimStart('.') == host }
+        cookies.entries.removeIf {
+            val d = it.value.str("domain").trimStart('.').lowercase()
+            host == d || host.endsWith(".$d")
+        }
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val matching = list.withIndex().filter { (_, c) ->
+            val d = c.str("domain").trimStart('.').lowercase()
+            d.isNotEmpty() && (host == d || host.endsWith(".$d"))
+        }.sortedWith(compareBy<IndexedValue<JsonObject>>(
+            { if (it.value.str("value").isNotBlank()) 1 else 0 },
+            { val e = it.value.get("expires")?.asDouble ?: -1.0; if (e > 0 && e <= nowSec) 0 else 1 },
+            { val e = it.value.get("expires")?.asDouble ?: -1.0; if (e > 0) e else 0.0 },
+            { it.index }
+        ))
         val jar = linkedMapOf<String,String>()
-        list.forEach { c ->
-            val d = c.str("domain").trimStart('.')
-            if (host == d || host.endsWith(".$d")) { remember(c); jar[c.str("name")] = c.str("value") }
+        matching.forEach { (_, c) ->
+            val e = c.get("expires")?.asDouble ?: -1.0
+            remember(c)
+            if (e <= 0 || e > nowSec) jar[c.str("name")] = c.str("value")
         }
         CacheManager.deleteMemory("${domain}_session_cookie")
         CookieStore.setCookie(raw,CookieStore.mapToCookie(jar))
