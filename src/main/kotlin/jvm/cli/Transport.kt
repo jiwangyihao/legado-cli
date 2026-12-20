@@ -141,8 +141,9 @@ object Transport {
                 Session.headers.forEach { (key,value) -> builder.header(key,value) }
             }
             val outgoing = if (useCookies) CookieManager.loadRequest(builder.build()) else builder.build()
-            // Browser admission accounts for the navigation and its redirects. Never probe it first.
-            if (budget.args.browserFirst(request.method)) return interactiveResponse(outgoing, prior)
+            budget.admitBrowserFirst(outgoing, js, prior != null)?.use { lease ->
+                return interactiveResponse(outgoing, prior).also { lease.record["status"] = it.code }
+            }
             val lease = budget.admit(url.toString(),request.method,js,prior != null)
             var needInteractive = false
             lease.use {
@@ -234,3 +235,8 @@ object Transport {
         override fun usingProxy() = false
     }
 }
+
+// Live interactive Chromium bypasses Fetch interception, so the bridge cannot admit the navigation.
+internal fun Budget.admitBrowserFirst(request: Request, js: Boolean, redirect: Boolean): Lease? =
+    if (args.browserFirst(request.method)) admit(request.url.toString(), request.method, js, redirect, browser = true, interactive = true)
+    else null

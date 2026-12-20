@@ -78,6 +78,19 @@ class KernelTest {
         assertFalse(search("--live").browserFirst("GET"))
         assertFalse(search("--fixture", "probe.json", "--interactive-browser").browserFirst("GET"))
     }
+    @Test fun browserFirstChargesEachNavigationBeforeDispatch() {
+        val budget = Budget(Options(arrayOf("search", "source.json", "--query", "book", "--live", "--interactive-browser", "--max-requests", "3")))
+        fun navigate(path: String) = budget.admitBrowserFirst(
+            okhttp3.Request.Builder().url("https://example.org/$path").build(), js = false, redirect = false)
+        for (path in listOf("search", "detail", "chapter")) navigate(path)!!.close()
+        assertEquals(3, budget.counts["usedRequests"])
+        val previous = Guard.failure
+        try {
+            assertEquals("BUDGET_EXCEEDED", assertThrows(Stop::class.java) { navigate("next") }.code)
+        } finally {
+            Guard.failure = previous
+        }
+    }
     @Test fun interactiveCallTimeoutAndLiveKeepAlive() {
         assertEquals(0L, Transport.liveCallTimeoutMs(interactive = true, timeoutMs = 20000))
         assertEquals(20000L, Transport.liveCallTimeoutMs(interactive = false, timeoutMs = 20000))
