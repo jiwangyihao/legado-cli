@@ -123,7 +123,6 @@ object Transport {
         var prior: Response? = null
         val anonymous = budget.args.anonymous
         val follow = request.tag(JsoupConnection::class.java) == null
-        var escalated = false
         while (true) {
             val url = request.url
             val useCookies = !anonymous && (request.header(CookieManager.cookieJarHeader) == "1" || (url.origin() == origin && Session.hasCookies()))
@@ -142,6 +141,8 @@ object Transport {
                 Session.headers.forEach { (key,value) -> builder.header(key,value) }
             }
             val outgoing = if (useCookies) CookieManager.loadRequest(builder.build()) else builder.build()
+            // Browser admission accounts for the navigation and its redirects. Never probe it first.
+            if (budget.args.browserFirst(request.method)) return interactiveResponse(outgoing, prior)
             val lease = budget.admit(url.toString(),request.method,js,prior != null)
             var needInteractive = false
             lease.use {
@@ -170,7 +171,7 @@ object Transport {
                         restrictedCode = budget.checkRestricted(res.code, String(bytes,charset))
                     }
                     if (restrictedCode != null) {
-                        if (budget.args.interactiveBrowser && !escalated && res.code != 429) {
+                        if (budget.args.interactiveBrowser && res.code != 429) {
                             needInteractive = true
                             return@use
                         }
@@ -193,19 +194,19 @@ object Transport {
                     }.build()
                 }
             }
-            if (needInteractive) {
-                escalated = true
-                val safeHeaders = linkedMapOf<String, String>()
-                for (name in outgoing.headers.names()) {
-                    if (!Secrets.sensitive(name) && name.lowercase() !in setOf("connection", "host", "content-length", "accept-encoding")) {
-                        outgoing.header(name)?.let { safeHeaders[name] = it }
-                    }
-                }
-                val verified = Browser.interactive(url.toString(), "Verification", headerMap = safeHeaders)
-                return Response.Builder().request(outgoing).protocol(Protocol.HTTP_1_1).message("OK")
-                    .code(200).body(verified.body.orEmpty().toByteArray().toResponseBody("text/html; charset=utf-8".toMediaTypeOrNull())).build()
+            if (needInteractive) return interactiveResponse(outgoing, prior)
+        }
+    }
+    private fun interactiveResponse(request: Request, prior: Response?): Response {
+        val safeHeaders = linkedMapOf<String, String>()
+        for (name in request.headers.names()) {
+            if (!Secrets.sensitive(name) && name.lowercase() !in setOf("connection", "host", "content-length", "accept-encoding")) {
+                request.header(name)?.let { safeHeaders[name] = it }
             }
         }
+        val verified = Browser.interactive(request.url.toString(), "Verification", headerMap = safeHeaders)
+        return verified.raw.newBuilder().priorResponse(prior)
+            .body(verified.body.orEmpty().toResponseBody("text/html; charset=utf-8".toMediaTypeOrNull())).build()
     }
     // JsExtensions.get/head/post use Jsoup's URLConnection, not the app's OkHttp singleton.
     private class JsoupConnection(url: URL): HttpURLConnection(url) {

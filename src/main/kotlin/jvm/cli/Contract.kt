@@ -35,6 +35,7 @@ class Options(args: Array<String>) {
     val live get() = has("live")
     val anonymous get() = has("no-cookies")
     val interactiveBrowser get() = has("interactive-browser")
+    fun browserFirst(method: String) = live && interactiveBrowser && method == "GET"
     val mode get() = when {
         static -> "offline"
         remoteDebug -> "legado-web"

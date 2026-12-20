@@ -165,8 +165,10 @@ class Bridge(Local):
         self.server.pages['/start'] = (200, captcha, {})
         doc = self.search(code=4)
         self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
+        self.server.seen.clear()
         doc = self.search('--interactive-browser', code=6)
         self.assertEqual(doc['diagnostics'][0]['code'], 'NO_DESKTOP_DISPLAY')
+        self.assertEqual(self.paths(), [])
         self.server.pages['/start'] = (200, '<a href="/b">Seed</a>', {})
         self.source['ruleSearch']['name'] = "@js:java.startBrowserAwait('" + self.url + "/captcha','Verify').body()"
         doc = self.search(code=6)

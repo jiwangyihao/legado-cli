@@ -52,9 +52,11 @@ printf '%s\n' '{"op":"health","mode":"offline"}' | webview-bridge/bin/legado-web
 预期 / Expect: `ok=true`, `diagnostics.headless=false`, `diagnostics.admittedRequests=0`.
 
 - **被动浏览器环境 JS 等待（`offline` 与 `--live` 一致）**：遇 `_cf_chl_opt`、`Just a moment...`、`no-js`、`somework` 等被动等待页时，非 `--no-cookies` 模式下允许标准非 headless 浏览器（Linux 非交互按需使用 `Xvfb`）自然加载等待通过并同步 Cookie；若等待窗口结束仍滞留，不执行 `webJs` 并回报 `CHALLENGE_REQUIRED`。
+- `--live --interactive-browser` 的 GET 请求直接在可见浏览器中打开，不先发送 HTTP 探测请求。其他方法和离线夹具仍按原路径处理。
 - **显式人工交互验证（`--interactive-browser` + `--session-state`）**：默认关闭且与 `--no-cookies` 互斥。启用后遇交互式验证码/登录墙或书源调用 `java.startBrowserAwait(...)` 时，检查真实用户交互桌面（Linux 须存在真实 `$DISPLAY` 或 `$WAYLAND_DISPLAY` 套接字，内部私启 `Xvfb` 不算用户桌面），无桌面严格报 `NO_DESKTOP_DISPLAY`（退出 6）绝不静默回退；有桌面时打开可见浏览器窗口等待人工完成验证（零自动点击/解题），关闭窗口或超时返回失败且绝不覆写既有 `0600` `--session-state`；通过后原子保存 `0600` Cookie 与有效 UA 供后续独立 CLI 复用。离线自动化测试仅使用本地回环 Mock 与受控测试显示，不等同于真实桌面人工验收。
 
 - **Passive JS wait (unified across `offline` and `--live`)**: passive environment pages (`_cf_chl_opt`, `Just a moment...`, `no-js`, `somework`) load naturally in a standard headed browser (using `Xvfb` on headless Linux for non-interactive runs) with every hop admitted against the shared budget; stuck pages abort with `CHALLENGE_REQUIRED` without running `webJs`.
+- With `--live --interactive-browser`, GET requests open directly in a visible browser without an initial HTTP probe. Other methods and offline fixtures retain their usual transport.
 - **Explicit manual verification (`--interactive-browser` + `--session-state`)**: opt-in and mutually exclusive with `--no-cookies`. On interactive captchas/login walls or `java.startBrowserAwait(...)`, requires a real interactive desktop display (otherwise exits `6` with `NO_DESKTOP_DISPLAY`, never falling back to private `Xvfb`). Window close or timeout fails without modifying any existing `0600` session file; passing verification atomically persists `0600` cookies and effective UA for subsequent CLI runs. Headless loopback tests do not replace real desktop acceptance.
 ## 同机阅读 App 调试 / Remote Legado Web Service (`--legado-web`)
 

@@ -69,6 +69,15 @@ class KernelTest {
             io.legado.app.help.http.CookieStore.getCookie("https://www.bilinovel.com/search.html"))
         assertEquals("FRESH_CF", jarMap["cf_clearance"])
     }
+    @Test fun browserFirstOnlyForInteractiveLiveGets() {
+        fun search(vararg args: String) = Options(arrayOf("search", "source.json", "--query", "book", *args))
+        val interactive = search("--live", "--interactive-browser")
+        assertTrue(interactive.browserFirst("GET"))
+        assertFalse(interactive.browserFirst("POST"))
+        assertFalse(interactive.browserFirst("HEAD"))
+        assertFalse(search("--live").browserFirst("GET"))
+        assertFalse(search("--fixture", "probe.json", "--interactive-browser").browserFirst("GET"))
+    }
     @Test fun interactiveCallTimeoutAndLiveKeepAlive() {
         assertEquals(0L, Transport.liveCallTimeoutMs(interactive = true, timeoutMs = 20000))
         assertEquals(20000L, Transport.liveCallTimeoutMs(interactive = false, timeoutMs = 20000))
