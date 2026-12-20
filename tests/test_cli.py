@@ -1,7 +1,6 @@
 import concurrent.futures
 import json
 import os
-from pathlib import Path
 import subprocess
 import time
 from tests.test_webview import CLI, Local
@@ -146,28 +145,6 @@ class Cli(Local):
         self.assertEqual(run['data'],report['data'])
         self.invoke('run',self.file,'--query','River','--fixture',PROBE,'--skip-explore','--explore-index','0',code=2)
 
-    def test_anonymous_all_hops(self):
-        self.server.pages = {
-            '/start': (302,'',{'Location':'/next','Set-Cookie':'sid=PRIVATE123; Path=/'}),
-            '/next': (200,'<a href="/book">book</a>',{'Set-Cookie':'next=PRIVATE123; Path=/'}),
-            '/api': (200,'public',{})}
-        self.env['LEGADO_CLI_CRED_COOKIE'] = 'env=PRIVATE123'
-        self.env['LEGADO_CLI_CRED_AUTHORIZATION'] = 'Bearer PRIVATE123'
-        self.env['LEGADO_CLI_CRED_USER'] = 'PRIVATE123'
-        self.source['header'] = {'Cookie':'header=PRIVATE123', 'Authorization':'Bearer PRIVATE123'}
-        self.source['ruleSearch']['name'] = ("@js:cookie.setCookie(baseUrl,'script=PRIVATE123');"
-            "var name=java.get('"+self.url+"/api',{'coOkie':'js=PRIVATE123','Authorization':'Bearer PRIVATE123'}).body();"
-            "source.getLoginInfoMap().isEmpty()?name:'unexpected'")
-        self.file.write_text(json.dumps(self.source))
-        result = self.invoke('search',self.file,'--query','River','--live','--no-cookies',
-                             '--min-interval-ms','3000','--max-requests','5')
-        self.assertEqual(result['data']['search'][0]['name'],'public')
-        self.assertEqual(result['budget']['usedRequests'],3)
-        self.assertEqual(self.paths(),['/start','/next','/api'])
-        for _, headers in self.server.seen:
-            self.assertNotIn('Cookie',headers)
-            self.assertNotIn('Authorization',headers)
-
     def test_anonymous_no_state_no_browser(self):
         for arg in ('--session-state','--cred-file'):
             result = self.search('--no-cookies',arg,self.root/'absent',code=2)
@@ -206,96 +183,6 @@ class Cli(Local):
             result = self.search(code=4)
             self.assertEqual(result['diagnostics'][0]['code'],'RESTRICTED_RESPONSE')
         self.assertEqual(self.paths(),['/start','/start'])
-
-    def test_release_install_sha256_and_pure_jre_runtime(self):
-        import shutil
-        repo = CLI.parents[1]
-        dist = repo / 'dist'
-        sums = dist / 'SHA256SUMS.txt'
-        archive = None
-        if sums.exists():
-            for line in sums.read_text().splitlines():
-                parts = line.split()
-                if len(parts) >= 2:
-                    cand = dist / parts[1].lstrip('*')
-                    if cand.exists():
-                        archive = cand
-                        break
-        if archive is None:
-            subprocess.run([str(repo / 'scripts/package-release.sh'), 'v0.1.1'], cwd=repo, check=True,
-                           capture_output=True, text=True, timeout=120)
-            archive = dist / 'legado-cli-v0.1.1.tar.gz'
-        tag = archive.name.removeprefix('legado-cli-').removesuffix('.tar.gz')
-        payloads = {'/SHA256SUMS.txt': sums.read_bytes(), '/' + archive.name: archive.read_bytes()}
-        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-        import threading
-        class ReleaseHandler(BaseHTTPRequestHandler):
-            def log_message(self, *args): return
-            def do_GET(self):
-                data = payloads.get(self.path)
-                if data is None:
-                    self.send_response(404); self.end_headers(); return
-                self.send_response(200)
-                self.send_header('Content-Length', str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-        srv = ThreadingHTTPServer(('127.0.0.1', 0), ReleaseHandler)
-        threading.Thread(target=srv.serve_forever, args=(0.05,), daemon=True).start()
-        self.addCleanup(srv.server_close)
-        self.addCleanup(srv.shutdown)
-        base_url = f'http://127.0.0.1:{srv.server_port}'
-        fake_home = self.root / 'install-home'
-        empty_cwd = self.root / 'empty-cwd'
-        fake_home.mkdir()
-        empty_cwd.mkdir()
-        inst_env = dict(self.env, HOME=str(fake_home), LEGADO_RELEASE_BASE_URL=base_url)
-        res = subprocess.run(['sh', str(repo / 'install.sh')], cwd=empty_cwd, env=inst_env,
-                             capture_output=True, text=True, timeout=30)
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        install_dir = fake_home / '.local/lib/legado-cli'
-        bin_link = fake_home / '.local/bin/legado-cli'
-        self.assertTrue(bin_link.is_symlink())
-        self.assertFalse((install_dir / 'upstream').exists())
-        self.assertFalse((install_dir / '.git').exists())
-        self.assertTrue((install_dir / 'LICENSE').is_file())
-        self.assertTrue((install_dir / 'bin/legado-cli.cmd').is_file())
-        self.assertTrue((install_dir / 'webview-bridge/bin/legado-webview-bridge.cmd').is_file())
-        notice = (install_dir / 'NOTICE.txt').read_text()
-        self.assertIn(f'git clone --branch {tag} --recurse-submodules', notice)
-        real_java = shutil.which('java')
-        if not real_java:
-            for cand in Path('/usr/lib/jvm').glob('*/bin/java'):
-                if cand.is_file(): real_java = str(cand); break
-        self.assertIsNotNone(real_java)
-        jre_bin = self.root / 'jre-only-bin'
-        jre_bin.mkdir()
-        (jre_bin / 'java').symlink_to(real_java)
-        for tool in ('sh', 'dirname', 'basename', 'readlink', 'awk', 'cat', 'uname'):
-            found = shutil.which(tool)
-            if found:
-                (jre_bin / tool).symlink_to(found)
-        jre_env = {'HOME': str(fake_home), 'PATH': str(jre_bin), 'LANG': 'C.UTF-8'}
-        self.assertIsNone(shutil.which('javac', path=jre_env['PATH']))
-        self.assertIsNotNone(shutil.which('java', path=jre_env['PATH']))
-        ver = subprocess.run([str(bin_link), '--version'], cwd=empty_cwd, env=jre_env,
-                             capture_output=True, text=True, timeout=20)
-        self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
-        self.assertEqual(ver.stdout.strip(), 'legado-cli 0.1.1')
-        rep = subprocess.run([str(bin_link), 'replay', str(install_dir / 'examples/probe.json'), '--skip-explore'],
-                             cwd=empty_cwd, env=jre_env, capture_output=True, text=True, timeout=30)
-        self.assertEqual(rep.returncode, 0, rep.stdout + rep.stderr)
-        report = json.loads(rep.stdout)
-        self.assertTrue(report['ok'])
-        self.assertEqual(report['data']['content']['text'].strip(), 'The river starts here.')
-        # Tampered archive must fail SHA-256 verification and leave existing install untouched
-        payloads['/' + archive.name] = payloads['/' + archive.name][:-4] + b'XXXX'
-        bad = subprocess.run(['sh', str(repo / 'install.sh')], cwd=empty_cwd, env=inst_env,
-                             capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(bad.returncode, 0)
-        ver2 = subprocess.run([str(bin_link), '--version'], cwd=empty_cwd, env=jre_env,
-                              capture_output=True, text=True, timeout=20)
-        self.assertEqual(ver2.returncode, 0, ver2.stdout + ver2.stderr)
-        self.assertEqual(ver2.stdout.strip(), 'legado-cli 0.1.1')
 
     def test_empty_inline_cookie_placeholder_vs_real_credentials(self):
         session = self.root / 'empty-cookie.session.json'

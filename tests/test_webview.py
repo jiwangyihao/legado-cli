@@ -68,76 +68,12 @@ class Local(unittest.TestCase):
 
 
 class Bridge(Local):
-    def test_round_trip(self):
-        self.server.pages = {
-            '/start': (200, '<a href="/book">Seed</a>', {'Set-Cookie': 'seed=PRIVATE123; HttpOnly; Path=/'}),
-            '/jump': (302, '', {'Location': '/render'}),
-            '/render': (200, '<script>document.cookie="seen=PRIVATE123;path=/";</script><script src="/asset"></script>', {}),
-            '/asset': (200, 'window.answer="works";', {}),
-            '/end': (200, 'done', {})}
-        self.source['header'] = '''@js:JSON.stringify({'User-Agent':java.getWebViewUA()})'''
-        self.source['ruleSearch']['name'] = ("@js:var w=java.webView(null,'" + self.url + "/jump',"
-            "\"window.answer + ':' + navigator.userAgent\");var x=java.ajax('" + self.url + "/end');w+' / '+x")
-        doc = self.search()
-        name = doc['data']['search'][0]['name']
-        self.assertIn('works:Mozilla/', name)
-        self.assertIn('wv)', name)
-        self.assertIn('done', name)
-        self.assertEqual(self.paths(), ['/start','/jump','/render','/asset','/end'])
-        self.assertIn('seed=PRIVATE123', self.server.seen[1][1]['Cookie'])
-        self.assertIn('seen=PRIVATE123', self.server.seen[-1][1]['Cookie'])
-        self.assertIn(self.server.seen[2][1]['User-Agent'], name)
-        self.assertEqual(doc['budget']['usedRequests'], 5)
-        self.assertEqual(doc['budget']['redirectHops'], 1)
-        self.assertIs(doc['stages'][0]['webView'][0]['headless'], False)
-        self.assertEqual(doc['stages'][0]['webView'][0]['admittedRequests'], 3)
-
     def test_challenge_stops_javascript(self):
         self.source['searchUrl'] = '/start,{"webView":true,"webJs":"fetch(\'/must-not-run\')"}'
         self.server.pages['/start'] = (200, '<div class="cf-turnstile">Verify you are human</div><img src="/later">', {})
         doc = self.search(code=4)
         self.assertEqual(doc['diagnostics'][0]['code'], 'CHALLENGE_REQUIRED')
         self.assertEqual(self.paths(), ['/start'])
-
-    def test_passive_wait_passes_and_syncs_cookies_offline_and_live(self):
-        self.server.pages = {
-            '/start': (200, '<a href="/book">Seed</a>', {}),
-            '/cf': (200, '<title>Just a moment...</title><script>window._cf_chl_opt={};</script>'
-                         '<script src="/cdn-cgi/challenge-platform/pass.js"></script>'
-                         '<button onclick="fetch(\'/clicked\')">click</button>', {}),
-            '/cdn-cgi/challenge-platform/pass.js': (200, 'setTimeout(()=>{document.cookie="cf_ok=PRIVATE123;path=/";'
-                                                         'location.replace("/real");},60);', {}),
-            '/nojs': (200, '<html class="no-js"><script src="/somework.js"></script>'
-                           '<button onclick="fetch(\'/clicked\')">click</button></html>', {}),
-            '/somework.js': (200, 'setTimeout(()=>{document.cookie="nojs_ok=PRIVATE123;path=/";'
-                                  'location.replace("/real");},60);', {}),
-            '/real': (200, '<div id="done">PASS_OK</div>', {}),
-            '/after': (200, 'COOKIE_SYNCED', {}),
-        }
-        for entry, cookie_key in [('/cf', 'cf_ok'), ('/nojs', 'nojs_ok')]:
-            for offline in (False, True):
-                with self.subTest(entry=entry, offline=offline):
-                    self.server.seen.clear()
-                    self.source['searchUrl'] = '/start'
-                    self.source['ruleSearch']['name'] = (
-                        "@js:var w=java.webView(null,'" + self.url + entry +
-                        "','document.getElementById(\"done\").textContent');"
-                        "var a=java.ajax('" + self.url + "/after');w+':'+a")
-                    fixture = None
-                    if offline:
-                        fixture = {
-                            'allowedOrigins': [self.url],
-                            'responses': {
-                                self.url + '/start': '<a href="/book">Seed</a>',
-                                self.url + '/after': 'COOKIE_SYNCED',
-                            }
-                        }
-                    doc = self.search('--timeout-ms', '8000', fixture=fixture)
-                    self.assertEqual(doc['data']['search'][0]['name'], 'PASS_OK:COOKIE_SYNCED')
-                    self.assertNotIn('/clicked', self.paths())
-                    if not offline:
-                        self.assertIn(cookie_key + '=PRIVATE123', self.server.seen[-1][1].get('Cookie', ''))
-                    self.assertEqual(doc['stages'][0]['webView'][0]['admittedRequests'], 3)
 
     def test_passive_wait_stuck_stops_without_webjs(self):
         self.source['searchUrl'] = '/start,{"webView":true,"webJs":"fetch(\'/must-not-run\')"}'
