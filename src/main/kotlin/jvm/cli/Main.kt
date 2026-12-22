@@ -1,6 +1,7 @@
 package legado
 
 import com.google.gson.*
+import com.script.rhino.RhinoScriptEngine
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.*
 import io.legado.app.help.source.exploreKinds
@@ -15,6 +16,18 @@ fun bookData(b: Book) = row("bookUrl" to b.bookUrl,"tocUrl" to b.tocUrl,"name" t
     "kind" to b.kind,"coverUrl" to b.coverUrl,"intro" to b.intro,"lastChapter" to b.latestChapterTitle,"wordCount" to b.wordCount)
 fun chapterData(c: BookChapter) = row("title" to c.title,"chapterName" to c.title,"url" to c.getAbsoluteURL(),
     "chapterUrl" to c.getAbsoluteURL(),"isVolume" to c.isVolume,"isVip" to c.isVip,"isPay" to c.isPay,"index" to c.index)
+
+internal suspend fun BookSource.exploreUrlAt(index: Int): String? {
+    // Upstream's suspend runScriptWithContext enters Rhino before evalJS initializes its factory.
+    RhinoScriptEngine
+    var remaining = index
+    for (kind in exploreKinds()) {
+        val url = kind.url
+        if (url.isNullOrBlank() || kind.title.startsWith("ERROR:")) continue
+        if (remaining-- == 0) return url
+    }
+    return null
+}
 
 private class Run(val argv: Array<String>) {
     private val diagnostics = mutableListOf<Row>()
@@ -93,7 +106,7 @@ private class Run(val argv: Array<String>) {
                 row("title" to Session.chapter.title,"text" to content,"pages" to pages())
             }
             "explore" -> {
-                val url = opts["explore-url"] ?: source.exploreKinds().getOrNull(opts.number("explore-index",0))?.url
+                val url = opts["explore-url"] ?: source.exploreUrlAt(opts.number("explore-index",0))
                     ?: throw Stop("EXPLORE_SELECTION",2)
                 WebBook.exploreBookAwait(source,url).map { bookData(it.toBook()) }
             }

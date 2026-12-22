@@ -3,12 +3,24 @@ package legado
 import com.script.rhino.RhinoClassShutter
 import com.script.rhino.RhinoScriptEngine
 import io.legado.app.model.analyzeRule.*
+import io.legado.app.data.entities.BookSource
+import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import java.awt.Font
 import java.nio.ByteBuffer
 
 class KernelTest {
+    @Test fun exploreIndexesOnlyDestinations() = runBlocking {
+        val source = BookSource(bookSourceUrl = "https://explore.example.org", exploreUrl = """
+            @js:JSON.stringify([{title:'Section',url:null},{title:'Latest',url:'/latest'},
+                {title:'More',url:'  '},{title:'Popular',url:'/popular'}])
+        """.trimIndent())
+        assertEquals("/latest", source.exploreUrlAt(0))
+        assertEquals("/popular", source.exploreUrlAt(1))
+        assertNull(source.exploreUrlAt(2))
+    }
+
     @Test fun engine() {
         val rule = AnalyzeRule().setContent("<b>book</b>")
         assertTrue(RhinoClassShutter.visibleToScripts("java.lang.String"))
