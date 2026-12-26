@@ -23,7 +23,8 @@ object Session {
     var userAgent: String? = null
     var book = Book()
     var chapter = BookChapter()
-    fun open(args: Options, source: BookSource) {
+    private val profileHeaders = JsonObject()
+    fun open(args: Options, source: BookSource, profile: JsonObject? = null) {
         if (args.anonymous) {
             source.enabledCookieJar = false
             stripInlineHeaders(source, reject = false)
@@ -37,7 +38,11 @@ object Session {
                 store = parse(p).asJsonObject
             }
         }
-        val state = store.obj(key)
+        val state = profile ?: store.obj(key)
+        state.obj("profileHeaders").entrySet().forEach { (name, value) ->
+            profileHeaders.add(name, value)
+            headers[name] = value.asString
+        }
         state.get("book")?.asJsonObject?.let { b ->
             book = Book(bookUrl=b.str("bookUrl"),tocUrl=b.str("tocUrl"),origin=source.bookSourceUrl,
                 originName=source.bookSourceName,name=b.str("name"),author=b.str("author"),kind=b.str("kind"),
@@ -69,10 +74,13 @@ object Session {
             requireArg(file.normalize() != path?.normalize())
             privateFile(file)
             val auth = parse(file).asJsonObject
-            auth.obj("headers").entrySet().forEach { (k,v) -> headers[k] = v.asString }
+            auth.obj("headers").entrySet().forEach { (k,v) ->
+                headers[k] = v.asString
+                if (args.command == "auth") profileHeaders.add(k, v)
+            }
             auth.obj("loginInfo").entrySet().forEach { (k,v) -> info[k] = v.asString }
         }
-        for ((name,value) in System.getenv()) if (name.startsWith("LEGADO_CLI_CRED_")) {
+        for ((name,value) in System.getenv()) if (!args.reader && name.startsWith("LEGADO_CLI_CRED_")) {
             val k = name.removePrefix("LEGADO_CLI_CRED_").lowercase()
             if (k in listOf("cookie","authorization","x_api_key","token")) headers[k.replace('_','-')] = value else info[k] = value
         }
@@ -176,6 +184,13 @@ object Session {
         val hasCf = cookies.values.any { it.str("name") == "cf_clearance" && it.str("value").isNotBlank() } ||
             domains.any { CookieStore.cookieToMap(CookieStore.getCookie(it))["cf_clearance"]?.isNotBlank() == true }
         return cookies.size to hasCf
+    }
+    fun profileState(): JsonObject {
+        val state = json.toJsonTree(row("jar" to domains.associateWith { CookieStore.getCookie(it) },
+            "cookies" to cookies, "userAgent" to userAgent,
+            "cache" to appDb.cacheDao.entries.filterKeys { !it.startsWith("userInfo_") })).asJsonObject
+        state.add("profileHeaders", profileHeaders)
+        return state
     }
     fun save() {
         val p = path ?: return

@@ -41,9 +41,26 @@ legado-cli --version
 legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explore --pretty
 ```
 
-看到 `legado-cli 0.1.1`、`"ok": true`，并在结果里找到书名 `River`、首章 `Upstream` 和正文 `The river starts here.`，就跑通了。这个示例不访问书站。
+看到 `legado-cli 0.2.0`、`"ok": true`，并在结果里找到书名 `River`、首章 `Upstream` 和正文 `The river starts here.`，就跑通了。这个示例不访问书站。
 
 `export PATH` 只对当前终端和从它启动的程序生效。若 AI 说找不到命令，请把 `$HOME/.local/bin` 加入 shell 配置或助手环境的 PATH，重启助手后再试。
+
+## 长期阅读器（源码版 0.2.0）
+
+在仓库根目录用测试夹具演练，第二步填入返回的 `data.bookId`。普通书源换成自己的 JSON，书源数组用 `--source-index` 等选一项。
+
+```sh
+legado-cli shelf add examples/probe.json --book-url /book --name River
+export ID=...  # data.bookId
+legado-cli cache sync --book-id "$ID" --fixture examples/probe.json
+legado-cli read --book-id "$ID" --offline --chapter 1 --pretty
+legado-cli export --book-id "$ID" --offline --range 1- --format epub --output River.epub
+```
+
+- `shelf list` 列表；`shelf show|remove|progress --book-id ID` 查看、移除或更新进度（`progress` 加 `--chapter N [--offset N]`）。`read` 默认续读并返回整章和偏移，`--next` / `--prev` 跳卷。
+- `cache sync|status|clear --book-id ID` 同步、统计或清正文。同步需 `--fixture FILE` 或获授权的 `--live`，可用 `--range 1-5` 分批；`--offline` 只检查本地。`export` 支持 `txt|md|epub`，默认仅读缓存；`--fetch-missing` 配合夹具或实网补缺。章号、范围和 `missingChapters` 从 1 起含卷，`index`、`chapterIndex` 与目录差异从 0 起。缺章仍导出标题；离线阅读报 `CHAPTER_NOT_CACHED`，缺目录报 `TOC_NOT_CACHED`。
+- `auth login source.json --account work --cred-file private.json` 导入私有文件的 `headers`（不保存 loginInfo 密码），或获授权后改用 `--live --interactive-browser` 人工登录。`refresh` 同样提供新输入；`auth status|logout source.json --account work` 看状态或删除，`auth list` 列出摘要。状态仅估计本地有效期，可加 `--max-age-sec N`。同步时使用相同账号标签；`--no-cookies` 不加载 profile。
+- 存储顺序：`--home DIR`、`LEGADO_CLI_HOME`、`~/.local/share/legado-cli`。目录 0700，文件 0600，未加密；不同信任域、账号的书架和夹具应使用独立目录。只执行可信源，遇登录墙、验证码、限流或预算耗尽停止，不自动重试。
 
 ## 给 AI 哪些材料？
 

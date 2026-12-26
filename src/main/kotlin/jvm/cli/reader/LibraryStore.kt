@@ -118,7 +118,7 @@ class LibraryStore(val home: Path = defaultHome(), private val clock: Clock = Cl
     fun saveProfile(sourceUrl: String, account: String = "", state: JsonObject): Profile = locked {
         val path = profilePath(sourceUrl, account)
         val data = JsonObject()
-        for (key in listOf("jar", "cookies", "userAgent", "cache")) state[key]?.let { data.add(key, it.deepCopy()) }
+        for (key in listOf("jar", "cookies", "userAgent", "cache", "profileHeaders")) state[key]?.let { data.add(key, it.deepCopy()) }
         val cookies = data["cookies"]
         val entries = when {
             cookies == null -> emptyList()
