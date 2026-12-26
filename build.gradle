@@ -81,7 +81,7 @@ sourceSets.main {
 
 sourceSets.test.kotlin {
     srcDir 'upstream/legado/app/src/test/java'
-    include 'io/legado/app/JsTest.kt', 'KernelTest.kt'
+    include 'io/legado/app/JsTest.kt', 'KernelTest.kt', 'LibraryStoreTest.kt', 'BookExporterTest.kt', 'ReaderCliTest.kt'
 }
 
 dependencies {
@@ -105,6 +105,9 @@ dependencies {
 }
 
 test {
+    dependsOn jar
+    systemProperty 'reader.jar', jar.archiveFile.get().asFile.absolutePath
+    systemProperty 'reader.classpath', sourceSets.main.runtimeClasspath.asPath
     useJUnitPlatform()
     testLogging { events 'passed', 'failed'; exceptionFormat 'full'; showStandardStreams = true }
 }

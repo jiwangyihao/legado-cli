@@ -41,9 +41,26 @@ legado-cli --version
 legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explore --pretty
 ```
 
-Look for `legado-cli 0.1.1`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
+Look for `legado-cli 0.2.0`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
 
 `export PATH` applies only to this shell and its child processes. If your assistant cannot find the command, add `$HOME/.local/bin` to your shell profile or assistant PATH and restart it.
+
+## Persistent reader (source build 0.2.0)
+
+From the repository root, replace `...` with `data.bookId`. For a regular source use its JSON instead of the probe; select one entry with e.g. `--source-index`.
+
+```sh
+legado-cli shelf add examples/probe.json --book-url /book --name River
+export ID=...  # data.bookId
+legado-cli cache sync --book-id "$ID" --fixture examples/probe.json
+legado-cli read --book-id "$ID" --offline --chapter 1 --pretty
+legado-cli export --book-id "$ID" --offline --range 1- --format epub --output River.epub
+```
+
+- `shelf list` or `shelf show|remove|progress --book-id ID` (`progress` takes `--chapter N [--offset N]`). `read` resumes with full chapter and offset; `--next` / `--prev` skip volumes.
+- `cache sync|status|clear --book-id ID` updates, counts or clears bodies. Sync with `--fixture FILE` or authorized `--live`, optionally in batches (`--range 1-5`); `--offline` only checks local data. `export` accepts `txt|md|epub`; use `--fetch-missing` with a fixture or live opt-in to fill gaps. Chapter numbers, ranges and `missingChapters` start at 1 including volumes; `index`, `chapterIndex` and TOC diffs start at 0. Missing chapters retain headings. Offline reads report `TOC_NOT_CACHED` or `CHAPTER_NOT_CACHED`.
+- `auth login source.json --account work --cred-file private.json` imports private `headers`, not loginInfo passwords. Alternatively use authorized `--live --interactive-browser` for manual login. `refresh` takes fresh input too. Use `auth status|logout source.json --account work` or `auth list`. Local expiry estimates (`--max-age-sec N`) are not server verification. Sync with the same label; `--no-cookies` skips profiles.
+- Storage: `--home DIR`, then `LEGADO_CLI_HOME`, then `~/.local/share/legado-cli`. Private plaintext (0700 directories, 0600 files); isolate shelves and fixtures by account and trust level with separate homes. Only run trusted sources. Stop on login walls, challenges, rate limits or exhausted budgets.
 
 ## What should I give my assistant?
 
