@@ -41,11 +41,11 @@ legado-cli --version
 legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explore --pretty
 ```
 
-Look for `legado-cli 0.2.0`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
+Look for `legado-cli 0.2.1`, `"ok": true`, the book `River`, the first chapter `Upstream` and the text `The river starts here.` This example never contacts a book site.
 
 `export PATH` applies only to this shell and its child processes. If your assistant cannot find the command, add `$HOME/.local/bin` to your shell profile or assistant PATH and restart it.
 
-## Persistent reader (source build 0.2.0)
+## Persistent reader (0.2.1)
 
 From the repository root, replace `...` with `data.bookId`. For a regular source use its JSON instead of the probe; select one entry with e.g. `--source-index`.
 

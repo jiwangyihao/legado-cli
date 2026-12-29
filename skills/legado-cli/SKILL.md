@@ -220,7 +220,7 @@ legado-cli remote-debug "$SOURCE_FILE" --source-index 0 \
 - **绝不凭 WS close code `1000` 判通过**：必须由解析器确认搜索命中、详情、目录条数与非空正文四阶段全部成功，否则返回非零退出码（`5`）。
 - **安全红线**：阅读 Web 服务默认通配地址监听且无鉴权/TLS，**仅在可信家用 Wi-Fi 临时开启，调试完毕立即提醒关闭**。
 - **导入阅读 App**：Web 服务在线且确认保留时可直接加 `--keep-saved` 热写入；分享直链导入使用 `legado://booksource/importonline?src=<encoded_url>`（提供 GitHub Raw 与 jsDelivr 双直链；DSH Go 原生面板仅允许 `https://` 外链，`legado://` 需经授权 `mcp__phone__open` 唤起导入确认框）。
-## 长期阅读器（源码版 0.2.0）
+## 长期阅读器（0.2.1）
 
 在仓库根目录用测试夹具演练，第二步填入返回的 `data.bookId`。普通书源换成自己的 JSON，书源数组用 `--source-index` 等选一项。
 

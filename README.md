@@ -41,11 +41,11 @@ legado-cli --version
 legado-cli replay "$HOME/.local/lib/legado-cli/examples/probe.json" --skip-explore --pretty
 ```
 
-看到 `legado-cli 0.2.0`、`"ok": true`，并在结果里找到书名 `River`、首章 `Upstream` 和正文 `The river starts here.`，就跑通了。这个示例不访问书站。
+看到 `legado-cli 0.2.1`、`"ok": true`，并在结果里找到书名 `River`、首章 `Upstream` 和正文 `The river starts here.`，就跑通了。这个示例不访问书站。
 
 `export PATH` 只对当前终端和从它启动的程序生效。若 AI 说找不到命令，请把 `$HOME/.local/bin` 加入 shell 配置或助手环境的 PATH，重启助手后再试。
 
-## 长期阅读器（源码版 0.2.0）
+## 长期阅读器（0.2.1）
 
 在仓库根目录用测试夹具演练，第二步填入返回的 `data.bookId`。普通书源换成自己的 JSON，书源数组用 `--source-index` 等选一项。
 
