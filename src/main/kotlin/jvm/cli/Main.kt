@@ -166,6 +166,7 @@ private class Run(val argv: Array<String>) {
             val budget = Budget(opts)
             report["budget"] = budget.counts
             when {
+                opts.reader -> runBlocking { ReaderCommands(opts, budget, data, executed, ::select).run() }
                 opts.static -> static()
                 opts.remoteDebug -> remoteDebug()
                 else -> runBlocking { dynamic(budget) }
@@ -210,6 +211,11 @@ fun main(args: Array<String>) {
               content --chapter-url URL | explore [--explore-index N | --explore-url URL]
               run --query TEXT [--skip-explore]      First book and chapter, then discovery unless skipped
               remote-debug --legado-web URL --query TEXT [--ws-port N] [--timeout-ms N] [--keep-saved]
+            Reader: auth login|refresh|status|list|logout [SOURCE] [--account LABEL]
+              shelf add SOURCE --book-url URL | shelf list|show|remove|progress
+              cache sync|status|clear | read [--chapter N|--next|--prev]
+              export --format txt|md|epub --output FILE [--range SPEC] [--fetch-missing]
+              --book-id ID --home DIR [--offline | --fixture FILE | --live]
             Select one: --source-index N | --source-url URL | --source-name NAME
             Execution: --fixture FILE_OR_DIR | --live (explicit permission required)
             Replay: --only-field GROUP.FIELD | --break-at STAGE.FIELD|stepN

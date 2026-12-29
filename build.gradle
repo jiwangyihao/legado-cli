@@ -5,7 +5,7 @@ plugins {
 repositories { mavenCentral() }
 kotlin { jvmToolchain(21) }
 application { mainClass = 'legado.MainKt' }
-jar { manifest { attributes 'Premain-Class': 'legado.ProbeAgent', 'Implementation-Version': '0.2.0' } }
+jar { manifest { attributes 'Premain-Class': 'legado.ProbeAgent', 'Implementation-Version': '0.2.1' } }
 def app = 'upstream/legado/app/src/main/java'
 sourceSets.main {
     java {
@@ -81,7 +81,7 @@ sourceSets.main {
 
 sourceSets.test.kotlin {
     srcDir 'upstream/legado/app/src/test/java'
-    include 'io/legado/app/JsTest.kt', 'KernelTest.kt'
+    include 'io/legado/app/JsTest.kt', 'KernelTest.kt', 'LibraryStoreTest.kt', 'BookExporterTest.kt', 'ReaderCliTest.kt'
 }
 
 dependencies {
@@ -105,8 +105,38 @@ dependencies {
 }
 
 test {
+    dependsOn jar, installDist
+    systemProperty 'reader.jar', jar.archiveFile.get().asFile.absolutePath
+    systemProperty 'reader.classpath', sourceSets.main.runtimeClasspath.asPath
+    systemProperty 'reader.installDist', tasks.named('installDist').get().destinationDir.absolutePath
     useJUnitPlatform()
     testLogging { events 'passed', 'failed'; exceptionFormat 'full'; showStandardStreams = true }
+}
+
+tasks.named('startScripts') {
+    doLast {
+        def unixTarget = '-classpath "$CLASSPATH" \\'
+        def unixReplacement = [
+            '-Dlegado.home="$APP_HOME" \\',
+            '        -Djava.security.manager=allow \\',
+            '        -Xmx512m \\',
+            '        -javaagent:"$APP_HOME/lib/legado-cli.jar" \\',
+            '        -classpath "$CLASSPATH" \\',
+        ].join('\n')
+        def unixText = unixScript.getText('UTF-8')
+        if (!unixText.contains(unixTarget)) {
+            throw new GradleException("Unexpected unix startScript template in ${unixScript}")
+        }
+        unixScript.setText(unixText.replace(unixTarget, unixReplacement), 'UTF-8')
+
+        def winTarget = '-classpath "%CLASSPATH%"'
+        def winReplacement = '-Djava.net.useSystemProxies=true -Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8 -Dlegado.home="%APP_HOME%" -Djava.security.manager=allow -Xmx512m -javaagent:"%APP_HOME%\\lib\\legado-cli.jar" -classpath "%CLASSPATH%"'
+        def winText = windowsScript.getText('UTF-8')
+        if (!winText.contains(winTarget)) {
+            throw new GradleException("Unexpected windows startScript template in ${windowsScript}")
+        }
+        windowsScript.setText(winText.replace(winTarget, winReplacement), 'UTF-8')
+    }
 }
 
 tasks.register('origins') {

@@ -20,9 +20,17 @@ fun parse(path: Path): JsonElement = try {
 fun requireArg(ok: Boolean, code: String = "INVALID_ARGUMENT") { if (!ok) throw Stop(code, 2) }
 val stages = linkedMapOf("search" to "ruleSearch", "info" to "ruleBookInfo", "toc" to "ruleToc",
     "content" to "ruleContent", "explore" to "ruleExplore")
-val commands = stages.keys + setOf("validate", "inspect", "run", "replay", "remote-debug")
+val readerActions = mapOf(
+    "auth" to setOf("login", "refresh", "status", "list", "logout"),
+    "shelf" to setOf("add", "show", "list", "remove", "progress"),
+    "cache" to setOf("sync", "status", "clear"),
+    "read" to emptySet(), "export" to emptySet()
+)
+val commands = stages.keys + setOf("validate", "inspect", "run", "replay", "remote-debug") + readerActions.keys
 class Options(args: Array<String>) {
     val command = args.firstOrNull()?.takeIf { it in commands } ?: "unknown"
+    val reader = command in readerActions
+    val action = if (readerActions[command].isNullOrEmpty()) null else args.getOrNull(1)
     val paths = ArrayList<Path>()
     private val opts = mutableMapOf<String,String>()
     operator fun get(key: String) = opts[key]
@@ -37,18 +45,20 @@ class Options(args: Array<String>) {
     val interactiveBrowser get() = has("interactive-browser")
     fun browserFirst(method: String) = live && interactiveBrowser && method == "GET"
     val mode get() = when {
-        static -> "offline"
+        static || (reader && !live && !has("fixture")) -> "offline"
         remoteDebug -> "legado-web"
         live -> "live"
         else -> "replay"
     }
     val selectors = listOf("source-index", "source-name", "source-url")
     init {
-        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser","keep-saved")
+        val flags = setOf("live","allow-high-risk","pretty","json","no-cookies","skip-explore","interactive-browser","keep-saved") +
+            if (reader) setOf("offline", "fetch-missing", "next", "prev") else emptySet()
         val params = selectors + listOf("query","book-url","toc-url","chapter-url","explore-url","explore-index",
             "fixture","timeout-ms","interactive-timeout-ms","min-interval-ms","max-requests","max-redirects","cred-file","session-state","only-field","break-at",
-            "legado-web","ws-port")
-        var i = 1
+            "legado-web","ws-port") + if (reader) listOf("home", "account", "book-id", "name", "author",
+                "chapter", "offset", "range", "format", "output", "max-age-sec") else emptyList()
+        var i = if (action == null) 1 else 2
         while (i < args.size) {
             val arg = args[i++]
             if (!arg.startsWith("--")) { paths.add(Path.of(arg)); continue }
@@ -57,7 +67,16 @@ class Options(args: Array<String>) {
             opts[key] = if (key in flags) "true" else args.getOrNull(i++)?.takeUnless { it.isBlank() || it.startsWith("--") }
                 ?: throw Stop("INVALID_ARGUMENT",2)
         }
-        requireArg(command != "unknown" && paths.isNotEmpty() && (command == "validate" || paths.size == 1))
+        if (reader) {
+            val actions = readerActions.getValue(command)
+            requireArg(actions.isEmpty() || action in actions)
+            requireArg(paths.size <= 1 && !has("session-state") && !has("break-at") && !has("only-field"))
+            requireArg(!has("offline") || !(live || has("fixture") || has("fetch-missing")))
+            requireArg(!has("fetch-missing") || command == "export" && (live || has("fixture")))
+            requireArg(!interactiveBrowser || live && command == "auth" && action in setOf("login", "refresh"))
+            requireArg(!anonymous || command != "auth", "ANONYMOUS_CONFLICT")
+            requireArg(listOf("next", "prev", "chapter").count(::has) <= 1)
+        } else requireArg(command != "unknown" && paths.isNotEmpty() && (command == "validate" || paths.size == 1))
         requireArg(selectors.count(::has) <= 1 && !(has("explore-url") && has("explore-index")))
         requireArg(!live || !(has("only-field") || has("break-at") || has("fixture")))
         if (anonymous) requireArg(!static && !remoteDebug && !has("session-state") && !has("cred-file") && !interactiveBrowser, "ANONYMOUS_CONFLICT")
@@ -73,7 +92,7 @@ class Options(args: Array<String>) {
         } else {
             requireArg(!has("legado-web") && !has("ws-port") && !has("keep-saved"))
             if (has("interactive-timeout-ms")) requireArg(interactiveBrowser)
-            if (!static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
+            if (!reader && !static && command != "replay") requireArg(live || has("fixture"), "LIVE_OPT_IN_REQUIRED")
         }
         if (command in setOf("run","search","remote-debug")) requireArg(has("query"))
         if (command in setOf("info","toc","content")) requireArg(has(mapOf("info" to "book-url", "toc" to "toc-url", "content" to "chapter-url").getValue(command)))
