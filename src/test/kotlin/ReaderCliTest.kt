@@ -93,4 +93,45 @@ class ReaderCliTest {
         cli("shelf", "remove", *key)
         assertEquals(0, cli("shelf", "list")["books"].asJsonArray.size())
     }
+
+    @Test fun installDistLaunchersInjectJvmOptionsAndReplay() {
+        val installDir = Path.of(System.getProperty("reader.installDist"))
+        val unixScript = installDir.resolve("bin/legado-cli")
+        val winScript = installDir.resolve("bin/legado-cli.bat")
+        val unixText = Files.readString(unixScript)
+        val winText = Files.readString(winScript)
+        assertTrue(unixText.contains("-Dlegado.home=\"\$APP_HOME\""))
+        assertTrue(unixText.contains("-Djava.security.manager=allow"))
+        assertTrue(unixText.contains("-Xmx512m"))
+        assertTrue(unixText.contains("-javaagent:\"\$APP_HOME/lib/legado-cli.jar\""))
+        assertTrue(winText.contains("-Djava.net.useSystemProxies=true"))
+        assertTrue(winText.contains("-Dfile.encoding=UTF-8"))
+        assertTrue(winText.contains("-Dstdout.encoding=UTF-8"))
+        assertTrue(winText.contains("-Dstderr.encoding=UTF-8"))
+        assertTrue(winText.contains("-Dlegado.home=\"%APP_HOME%\""))
+        assertTrue(winText.contains("-Djava.security.manager=allow"))
+        assertTrue(winText.contains("-Xmx512m"))
+        assertTrue(winText.contains("-javaagent:\"%APP_HOME%\\lib\\legado-cli.jar\""))
+        val isWindows = System.getProperty("os.name").lowercase().contains("win")
+        val launcher = if (isWindows) listOf("cmd", "/c", winScript.toString()) else listOf(unixScript.toString())
+        fun runLauncher(vararg args: String): Pair<Int, String> {
+            val pb = ProcessBuilder(launcher + args)
+            pb.environment().apply {
+                keys.removeIf { it.startsWith("LEGADO_CLI_CRED_") }
+                put("JAVA_HOME", System.getProperty("java.home"))
+                put("LEGADO_CLI_HOME", home.toString())
+            }
+            val p = pb.redirectError(ProcessBuilder.Redirect.INHERIT).start()
+            val out = p.inputStream.bufferedReader().use { it.readText() }
+            return p.waitFor() to out
+        }
+        val (verCode, verOut) = runLauncher("--version")
+        assertEquals(0, verCode, verOut)
+        assertTrue(verOut.trim().startsWith("legado-cli "), verOut)
+        val (replayCode, replayOut) = runLauncher("replay", probe, "--skip-explore")
+        assertEquals(0, replayCode, replayOut)
+        val report = JsonParser.parseString(replayOut).asJsonObject
+        assertTrue(report["ok"].asBoolean, replayOut)
+        assertFalse(replayOut.contains("UnsupportedOperationException"), replayOut)
+    }
 }
