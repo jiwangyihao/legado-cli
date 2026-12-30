@@ -158,6 +158,58 @@ class KernelTest {
         assertNull(font.getGlyfByUnicode(66))
         println("QueryTTF ${bytes.size} B U+0041 -> 1 -> $outline -> U+0041")
     }
+    @Test fun noProxySocketFactoryAvoidsRecursiveSocksLookup() {
+        val srv = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        srv.createContext("/ping") { ex ->
+            val body = "pong".toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        srv.start()
+        val port = srv.address.port
+        val previousSelector = java.net.ProxySelector.getDefault()
+        val socketLookups = java.util.Collections.synchronizedList(mutableListOf<java.net.URI>())
+        val poisoned = object : java.net.ProxySelector() {
+            override fun select(uri: java.net.URI): List<java.net.Proxy> {
+                if (uri.scheme.equals("socket", ignoreCase = true)) {
+                    socketLookups += uri
+                    return listOf(java.net.Proxy(java.net.Proxy.Type.SOCKS, java.net.InetSocketAddress.createUnresolved("127.0.0.1", 1)))
+                }
+                return listOf(java.net.Proxy.NO_PROXY)
+            }
+            override fun connectFailed(uri: java.net.URI, sa: java.net.SocketAddress, ioe: java.io.IOException) = Unit
+        }
+        try {
+            java.net.ProxySelector.setDefault(poisoned)
+            val factory = Transport.noProxySocketFactory
+            val loopback = java.net.InetAddress.getByName("127.0.0.1")
+            factory.createSocket().use { s -> s.connect(java.net.InetSocketAddress(loopback, port)) }
+            factory.createSocket("127.0.0.1", port).use { s -> assertTrue(s.isConnected) }
+            factory.createSocket("127.0.0.1", port, loopback, 0).use { s -> assertTrue(s.isConnected) }
+            factory.createSocket(loopback, port).use { s -> assertTrue(s.isConnected) }
+            factory.createSocket(loopback, port, loopback, 0).use { s -> assertTrue(s.isConnected) }
+            val client = Transport.newBaseBuilder(live = false, interactiveBrowser = false, timeoutMs = 5000).build()
+            assertSame(factory, client.socketFactory)
+            assertEquals(java.net.Proxy.NO_PROXY, client.proxy)
+            val req = okhttp3.Request.Builder().url("http://127.0.0.1:$port/ping").build()
+            client.newCall(req).execute().use { res ->
+                assertEquals(200, res.code)
+                assertEquals("pong", res.body.string())
+            }
+            val liveClient = Transport.newBaseBuilder(live = true, interactiveBrowser = false, timeoutMs = 5000).build()
+            assertSame(factory, liveClient.socketFactory)
+            assertNull(liveClient.proxy)
+            assertNotNull(liveClient.proxySelector)
+            liveClient.newCall(req).execute().use { res ->
+                assertEquals(200, res.code)
+                assertEquals("pong", res.body.string())
+            }
+            assertTrue(socketLookups.isEmpty(), "Unexpected socket:// proxy lookups: $socketLookups")
+        } finally {
+            java.net.ProxySelector.setDefault(previousSelector)
+            srv.stop(0)
+        }
+    }
 }
 
 // Two glyphs: .notdef (empty) and an original, clockwise, on-curve triangle.

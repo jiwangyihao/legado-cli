@@ -17,6 +17,7 @@ import java.io.*
 import java.net.*
 import java.security.Permission
 import java.util.concurrent.TimeUnit
+import javax.net.SocketFactory
 
 // A raw socket or DNS lookup from a rule is never a second egress path. Pinned to JDK 21.
 private object Egress : SecurityManager() {
@@ -55,11 +56,14 @@ object Transport {
     lateinit var budget: Budget
     private lateinit var responses: JsonObject
     lateinit var origin: String
-    private val base by lazy {
+    internal val noProxySocketFactory: SocketFactory = NoProxySocketFactory
+    internal fun newBaseBuilder(live: Boolean, interactiveBrowser: Boolean, timeoutMs: Int): OkHttpClient.Builder =
         OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
             .fastFallback(false).retryOnConnectionFailure(false)
+            // Use Socket(Proxy.NO_PROXY) so JDK SocksSocketImpl does not re-query DefaultProxySelector on socket://127.0.0.1:port.
+            .socketFactory(noProxySocketFactory)
             .apply {
-                if (!budget.args.live) proxy(Proxy.NO_PROXY)
+                if (!live) proxy(Proxy.NO_PROXY)
                 else proxySelector(object : ProxySelector() {
                     private val sys = ProxySelector.getDefault()
                     override fun select(uri: URI): List<Proxy> {
@@ -72,10 +76,12 @@ object Transport {
                     }
                 })
             }
-            .callTimeout(liveCallTimeoutMs(budget.args.interactiveBrowser, budget.timeout), TimeUnit.MILLISECONDS)
-            .connectTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
-            .readTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS)
-            .writeTimeout(budget.timeout.toLong(), TimeUnit.MILLISECONDS).build()
+            .callTimeout(liveCallTimeoutMs(interactiveBrowser, timeoutMs), TimeUnit.MILLISECONDS)
+            .connectTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+    private val base by lazy {
+        newBaseBuilder(budget.args.live, budget.args.interactiveBrowser, budget.timeout).build()
     }
     internal fun liveCallTimeoutMs(interactive: Boolean, timeoutMs: Int): Long = if (interactive) 0L else timeoutMs.toLong()
     private val normal by lazy { build(false) }
@@ -233,6 +239,27 @@ object Transport {
         }
         override fun disconnect() { response.close() }
         override fun usingProxy() = false
+    }
+}
+
+private object NoProxySocketFactory : SocketFactory() {
+    override fun createSocket(): Socket = Socket(Proxy.NO_PROXY)
+    override fun createSocket(host: String, port: Int): Socket = connectNoProxy(InetSocketAddress(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        connectNoProxy(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
+    override fun createSocket(host: InetAddress, port: Int): Socket = connectNoProxy(InetSocketAddress(host, port))
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        connectNoProxy(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
+    private fun connectNoProxy(target: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+        val socket = Socket(Proxy.NO_PROXY)
+        try {
+            if (local != null) socket.bind(local)
+            socket.connect(target)
+            return socket
+        } catch (error: Throwable) {
+            runCatching { socket.close() }
+            throw error
+        }
     }
 }
 
